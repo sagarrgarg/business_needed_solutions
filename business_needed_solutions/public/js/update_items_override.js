@@ -85,11 +85,9 @@ business_needed_solutions.updateItems = (() => {
     if (!frm.has_perm("write")) return false;
 
     if (frm.doc.doctype === "Sales Order") {
-      // Same guards as ERPNext's own Sales Order "Update Items" button.
-      const canUpdateItems = !frm.doc.__onload || frm.doc.__onload.can_update_items;
+      // Sales Order has no __onload.can_update_items / is_subcontracted concept
+      // (those are Purchase Order only) — don't gate on them here.
       return (
-        canUpdateItems &&
-        !frm.doc.is_subcontracted &&
         !["Closed", "Completed"].includes(frm.doc.status) &&
         flt(frm.doc.per_delivered) < 100 &&
         flt(frm.doc.per_billed) < 100
