@@ -32,3 +32,16 @@ function bns_toggle_fssai(frm) {
 		}
 	);
 }
+
+// MSME (ported from sigzen_msme): the "License Details" tab shows only when MSME Settings > MSME Detail Source
+// is Address.
+frappe.ui.form.on("Address", {
+	refresh(frm) {
+		if (!frm.fields_dict.custom_msme_details) return;
+		frappe.db.get_single_value("MSME Settings", "msme_detail_source").then((source) => {
+			const show = (source || "Supplier") === "Address";
+			frm.toggle_display("custom_license_details_tab", show);
+			frm.toggle_display("custom_msme_details", show);
+		});
+	},
+});

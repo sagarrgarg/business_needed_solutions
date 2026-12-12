@@ -22,3 +22,18 @@ function _sync_standard_internal_visibility(frm) {
 		frm.set_df_property("is_internal_supplier", "hidden", 0);
 	}
 }
+
+/**
+ * MSME (ported from sigzen_msme): the "MSME Details" tab shows only when MSME Settings > MSME Detail Source
+ * is Supplier (the rows are read from the Address otherwise).
+ */
+frappe.ui.form.on("Supplier", {
+	refresh(frm) {
+		if (!frm.fields_dict.custom_msme_details) return;
+		frappe.db.get_single_value("MSME Settings", "msme_detail_source").then((source) => {
+			const show = (source || "Supplier") === "Supplier";
+			frm.toggle_display("custom_msme_details_tab", show);
+			frm.toggle_display("custom_msme_details", show);
+		});
+	},
+});

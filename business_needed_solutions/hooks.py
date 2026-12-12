@@ -145,12 +145,15 @@ jinja = {
 # ------------
 
 # before_install = "business_needed_solutions.install.before_install"
-# after_install = "business_needed_solutions.install.after_install"
+# MSME (ported from sigzen_msme): the Supplier / Address MSME fields that are missing
+after_install = ["business_needed_solutions.business_needed_solutions.msme.ensure_custom_fields"]
 
 # Uninstallation
 # ------------
 
-# before_uninstall = "business_needed_solutions.uninstall.before_uninstall"
+# MSME: while sigzen_msme stays installed, the MSME doctypes, report and fields go to its module first, so
+# removing BNS deletes none of them nor a row (Frappe deletes an app's records by module)
+before_uninstall = ["business_needed_solutions.business_needed_solutions.msme.release_to_sigzen"]
 # after_uninstall = "business_needed_solutions.uninstall.after_uninstall"
 
 # Integration Setup
@@ -166,7 +169,8 @@ jinja = {
 # To clean up dependencies/integrations with other apps
 # Name of the app being uninstalled is passed as an argument
 
-# before_app_uninstall = "business_needed_solutions.utils.before_app_uninstall"
+# MSME: when sigzen_msme is removed, its MSME doctypes, report and fields are taken over first (no row lost)
+before_app_uninstall = ["business_needed_solutions.business_needed_solutions.msme.claim_from_sigzen"]
 # after_app_uninstall = "business_needed_solutions.utils.after_app_uninstall"
 
 # Desk Notifications
@@ -210,7 +214,9 @@ override_doctype_class = {
 
 doc_events = {
     "Address": {
-        "before_save": "business_needed_solutions.business_needed_solutions.overrides.address_preferred_flags.enforce_suppress_preferred_address"
+        "before_save": "business_needed_solutions.business_needed_solutions.overrides.address_preferred_flags.enforce_suppress_preferred_address",
+        # MSME Registration Detail rows (when MSME Settings > MSME Detail Source is Address)
+        "validate": ["business_needed_solutions.business_needed_solutions.msme.validate_msme_details"],
     },
     "Customer": {
         "validate": [
@@ -222,6 +228,8 @@ doc_events = {
         "validate": [
             "business_needed_solutions.business_needed_solutions.overrides.pan_validation.validate_pan_uniqueness",
             "business_needed_solutions.bns_branch_accounting.overrides.internal_party.enforce_bns_over_standard_internal_supplier",
+            # MSME Registration Detail rows (when MSME Settings > MSME Detail Source is Supplier)
+            "business_needed_solutions.business_needed_solutions.msme.validate_msme_details",
         ]
     },
     "Item": {
@@ -609,6 +617,8 @@ after_migrate = [
     "business_needed_solutions.bns_web.setup.ensure_crm_country_field",
     # Rewrite every Bin that disagrees with its ledger as soon as the new code is live.
     "business_needed_solutions.business_needed_solutions.bin_ledger_sync.after_migrate_bin_ledger_sync",
+    # MSME: the Supplier / Address MSME fields that are missing (never changes one that exists)
+    "business_needed_solutions.business_needed_solutions.msme.ensure_custom_fields",
 ]
 
 # Runtime monkey-patches that must be available on any request/job.
