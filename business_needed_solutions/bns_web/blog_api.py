@@ -435,7 +435,11 @@ def _validate_since(since):
 	"""
 	if not since:
 		return None
-	if not frappe.utils.get_datetime(str(since).strip()):
+	try:
+		parsed = frappe.utils.get_datetime(str(since).strip())
+	except Exception:  # Frappe raises the parser's own error on junk, not a ValidationError
+		parsed = None
+	if not parsed:
 		frappe.throw(
 			_("Invalid `since` value {0} — expected YYYY-MM-DD HH:MM:SS[.ffffff]").format(since)
 		)
