@@ -169,28 +169,30 @@ def get_customer_invoice_and_paid_amounts(parties, company, report_date, show_fu
 
 def redistribute_negative_ageing_buckets(row, ageing_bucket_fields):
 	"""
-	After AR/AP netting, some ageing buckets may be negative. Redistribute by
-	treating the negative total as excess payment and applying it FIFO against
-	the oldest positive buckets. Preserves the overall bucket sum.
+	Bring a row's ageing buckets to one sign, the sign of their sum, oldest first, keeping the sum.
+
+	After AR/AP netting, or on a running account, a row mixes positive buckets (dues) and negative ones
+	(payments, advances). On a row that owes (sum >= 0) the negatives are excess payment applied FIFO against the
+	oldest positive buckets. On a row in advance (sum < 0) the dues are applied FIFO against the oldest advances,
+	and what is left of the advance keeps its age: it is not wiped to nothing.
 	"""
-	negative_total = 0.0
+	sign = -1 if sum(flt(row.get(f, 0.0)) for f in ageing_bucket_fields) < 0 else 1
+
+	against = 0.0
 	for field in ageing_bucket_fields:
-		val = flt(row.get(field, 0.0))
+		val = sign * flt(row.get(field, 0.0))
 		if val < 0:
-			negative_total += abs(val)
+			against -= val
 			row[field] = 0.0
 
-	if negative_total <= 0:
-		return
-
 	for field in reversed(ageing_bucket_fields):
-		if negative_total <= 0:
+		if against <= 0:
 			break
-		val = flt(row.get(field, 0.0))
+		val = sign * flt(row.get(field, 0.0))
 		if val > 0:
-			reduction = min(negative_total, val)
-			row[field] = val - reduction
-			negative_total -= reduction
+			reduction = min(against, val)
+			row[field] = sign * (val - reduction)
+			against -= reduction
 
 	row["total_due"] = sum(flt(row.get(f, 0.0)) for f in ageing_bucket_fields)
 
@@ -332,8 +334,7 @@ def get_pure_side(filters, account_type, restrict_to=None):
 		if abs(outstanding) <= ZERO:
 			continue
 
-		if filters.get("adjust_running_accounts"):
-			redistribute_negative_ageing_buckets(row, ageing_fields)
+		redistribute_negative_ageing_buckets(row, ageing_fields)  # always on: no switch
 		data.append(row)
 		roots.append(root)
 
@@ -479,6 +480,11 @@ class PureReceivablePayableReport(ReceivablePayableReport):
 
 
 class AccountsReceivablePayableSummary(ReceivablePayableReport):
+	def __init__(self, filters=None):
+		# The pure reports age as at their report date (ERPNext's own default, "Age as on: Report Date"):
+		# without the filter ERPNext ages as at today, whatever date the report is struck at.
+		super().__init__(frappe._dict(filters or {}, age_as_on="Report Date"))
+
 	def run(self, args):
 		self.account_type = args.get("account_type")
 		# Pure: Customers on the receivable side, Suppliers on the payable side, unless the caller
@@ -503,8 +509,7 @@ class AccountsReceivablePayableSummary(ReceivablePayableReport):
 
 		self.get_party_total(args)
 
-		if self.filters.get("adjust_running_accounts"):
-			self.adjust_ageing_fifo()
+		self.adjust_ageing_fifo()  # running accounts age FIFO, always: no switch
 
 		if self.filters.show_gl_balance:
 			gl_balance_map = get_gl_balance(

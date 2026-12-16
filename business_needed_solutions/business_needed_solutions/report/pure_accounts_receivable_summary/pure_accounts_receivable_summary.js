@@ -151,11 +151,6 @@ frappe.query_reports["Pure Accounts Receivable Summary"] = {
 			label: __("Add Sales Person ?"),
 			fieldtype: "Check",
 		},
-		{
-			fieldname: "adjust_running_accounts",
-			label: __("Adjust Ageing for Running Accounts (FIFO)"),
-			fieldtype: "Check",
-		}
 	],
 
 	onload: function (report) {

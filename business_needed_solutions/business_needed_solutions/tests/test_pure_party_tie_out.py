@@ -26,6 +26,7 @@ from business_needed_solutions.business_needed_solutions.report.pure_party_trial
 COMPANY = "_Test Company"
 FROM, TO = "2026-04-01", "2026-06-30"
 BEFORE = "2026-02-10"  # inside the books, before the period
+MID = "2026-05-16"  # 45 days before the To Date
 SETTINGS = "BNS Branch Accounting Settings"
 
 
@@ -280,7 +281,65 @@ class TestPurePartyTieOut(FrappeTestCase):
 		trial_balance, receivable, _payable = self._tie_out()
 		self.assertEqual(flt(self._row(receivable, customer)["outstanding"], 2), 8000)
 
-		row = self._row(self._trial_balance(show_ageing=1), customer)
+		row = self._row(self._trial_balance(), customer)
 		self.assertEqual(flt(row["closing_debit"], 2), 8000)
 		self.assertEqual(flt(row["total_due"], 2), 8000)
 		self.assertEqual(flt(row["total_due_vs_closing"], 2), 0)
+
+	def test_running_account_ages_fifo_at_the_report_date_in_all_three(self):
+		"""An advance knocks off the party's oldest dues first (FIFO), always: there is no switch for it. Dues age
+		as at the report date (the summaries' Posting Date, the trial balance's To Date), not today."""
+		customer, supplier = self._customer(), self._supplier()
+		self._je(BEFORE, "Customer", customer, debit=1000)  # 140 days old at the To Date: 121-Above
+		self._je(TO, "Customer", customer, debit=500)  # 0 days: 0-30
+		self._je(MID, "Customer", customer, credit=300)  # unallocated receipt, 45 days: 31-60
+		self._je(BEFORE, "Supplier", supplier, credit=1000)
+		self._je(TO, "Supplier", supplier, credit=500)
+		self._je(MID, "Supplier", supplier, debit=300)  # unallocated advance paid
+
+		for filters in ({}, {"adjust_running_accounts": 0}):
+			for label, rows, party in (
+				("receivable", self._receivable(**filters), customer),
+				("payable", self._payable(**filters), supplier),
+				("trial balance", self._trial_balance(**filters), customer),
+				("trial balance", self._trial_balance(**filters), supplier),
+			):
+				row = self._row(rows, party)
+				self.assertEqual(
+					[flt(row.get(f), 2) for f in ("range1", "range2", "range5", "total_due")],
+					[500, 0, 700, 1200],
+					(label, filters),
+				)
+
+	def test_an_advance_keeps_its_age_in_all_three(self):
+		"""A party in advance keeps the advance's age: its dues knock off the oldest advances first, and what is
+		left ages where it was paid. The buckets add up to the outstanding; the trial balance shows the same
+		buckets on the side the line lands on."""
+		paid_ahead, paid_more = self._customer(), self._customer()
+		self._je(BEFORE, "Customer", paid_ahead, credit=500)  # advance alone, 140 days old: 121-Above
+		self._je(BEFORE, "Customer", paid_more, debit=1000)  # due, 140 days old
+		self._je(MID, "Customer", paid_more, credit=1500)  # receipt, 45 days old: 31-60
+
+		trial_balance = self._trial_balance()
+		for party, expected in ((paid_ahead, [0, 0, -500, -500]), (paid_more, [0, -500, 0, -500])):
+			fields = ("range1", "range2", "range5", "total_due")
+			row = self._row(self._receivable(), party)
+			self.assertEqual([flt(row.get(f), 2) for f in fields], expected, party)
+			self.assertEqual(flt(row["outstanding"], 2), expected[-1])
+			line = self._row(trial_balance, party)
+			self.assertEqual(line["ageing_side"], "Payable")
+			self.assertEqual([-flt(line.get(f), 2) for f in fields], expected, party)
+
+	def test_no_ageing_or_fifo_checkbox_in_the_three_reports(self):
+		import os
+
+		report_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "report")
+		for report in (
+			"pure_party_trial_balance",
+			"pure_accounts_receivable_summary",
+			"pure_accounts_payable_summary",
+		):
+			with open(os.path.join(report_dir, report, f"{report}.js")) as f:
+				script = f.read()
+			self.assertNotIn("adjust_running_accounts", script, report)
+			self.assertNotIn("show_ageing", script, report)

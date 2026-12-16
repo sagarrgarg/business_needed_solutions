@@ -494,20 +494,22 @@ BNS extends ERPNext with:
 
 ---
 
-## 6.6 Pure AR/AP Summary – FIFO Ageing Adjustment for Running Accounts
+## 6.6 Pure AR/AP Summary and Pure Party Trial Balance – FIFO Ageing for Running Accounts
 
-- **What:** Added `adjust_running_accounts` checkbox filter to both Pure Accounts Receivable Summary and Pure Accounts Payable Summary reports. When enabled, unallocated/on-account payments (negative outstanding entries) are virtually applied FIFO (oldest invoices first) to redistribute ageing buckets, eliminating misleading negative values in recent buckets and inflated amounts in older buckets.
+- **What:** In Pure Accounts Receivable Summary, Pure Accounts Payable Summary and Pure Party Trial Balance, ageing is always FIFO-adjusted for running accounts. There is no checkbox: the former `adjust_running_accounts` filter is gone and is ignored if passed. Unallocated/on-account payments (negative outstanding entries) are virtually applied FIFO (oldest invoices first) to redistribute ageing buckets, eliminating misleading negative values in recent buckets and inflated amounts in older buckets.
 - **Why:** Most parties operate on running accounts where payments are not reconciled bill-wise. Without reconciliation, ERPNext places on-account payments as negative outstanding in recent ageing buckets while old invoices remain fully outstanding in old buckets. This gives a distorted ageing picture even though total outstanding is correct.
 - **How it works:**
-  - `adjust_ageing_fifo()` method in `AccountsReceivablePayableSummary` runs after `get_party_total()` when the filter is checked.
+  - `adjust_ageing_fifo()` method in `AccountsReceivablePayableSummary` always runs after `get_party_total()`.
   - For each party, entries are separated into positive outstanding (invoices) and negative outstanding (advances/on-account payments).
   - Invoices are sorted by date (oldest first, using the same `ageing_based_on` filter — Posting Date or Due Date).
   - The total negative amount is applied FIFO against invoices, reducing oldest first.
   - Ageing buckets (`range1..rangeN`) and `total_due` are recalculated from adjusted invoice amounts.
   - `outstanding`, `invoiced`, `paid`, `credit_note`, `opening` remain untouched.
-- **Post-netting redistribution:** For parties with AR/AP netting (via Party Link or common parties), bucket-by-bucket subtraction can create new negatives. `redistribute_negative_ageing_buckets()` runs after netting in `execute()`: sums all negative buckets, zeroes them, then reduces the oldest positive buckets FIFO. This ensures all buckets are >= 0.
+- **Post-netting redistribution:** For parties with AR/AP netting (via Party Link or common parties), bucket-by-bucket subtraction can create new negatives. `redistribute_negative_ageing_buckets()` runs after netting in `execute()`: brings the buckets to one sign, the sign of their sum. On a row that owes, the negative buckets are zeroed and their total reduces the oldest positive buckets FIFO. On a row in advance (net negative), the dues reduce the oldest advances FIFO, and the advance left keeps its age rather than being wiped. Every bucket has the sign of the row's outstanding.
+- **Ageing date:** all three reports age as at their report date (Posting Date in the summaries, To Date in the trial balance). `AccountsReceivablePayableSummary.__init__` sets ERPNext's `age_as_on` to "Report Date"; without it ERPNext 16 ages as at today, whatever date the report is struck at.
+- **Pure Party Trial Balance:** always shows the netted ageing (the "Show netted ageing" checkbox is gone); Ageing Based On and Ageing Range are always visible. It runs the same summary class per side, then nets linked parties and redistributes negatives the same way.
 - **Invariant:** `sum(range1..rangeN) == outstanding` — preserved before and after adjustment.
-- **Impacted files:** `pure_accounts_receivable_summary.py`, `pure_accounts_receivable_summary.js`, `pure_accounts_payable_summary.py`, `pure_accounts_payable_summary.js`.
+- **Impacted files:** `pure_accounts_receivable_summary.py`, `pure_accounts_receivable_summary.js`, `pure_accounts_payable_summary.py`, `pure_accounts_payable_summary.js`, `pure_party_trial_balance.py`, `pure_party_trial_balance.js`. Tests: `tests/test_pure_party_tie_out.py`.
 - **Shared logic:** `AccountsReceivablePayableSummary` class is used by both AR and AP reports, so the FIFO method works for both automatically. `redistribute_negative_ageing_buckets()` is imported by the AP report from the AR report module.
 
 ---

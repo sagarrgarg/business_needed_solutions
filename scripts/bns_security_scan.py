@@ -108,9 +108,9 @@ _SIGN_FILTER_ALLOW = {
 	# FIFO advance-apply logic in Pure AR Summary: the positive list is
 	# invoices, the negative list is advances — they get netted against each
 	# other inside redistribute_negative_ageing_buckets, not dropped.
-	"business_needed_solutions/business_needed_solutions/report/pure_accounts_receivable_summary/pure_accounts_receivable_summary.py:671",
-	"business_needed_solutions/business_needed_solutions/report/pure_accounts_receivable_summary/pure_accounts_receivable_summary.py:672",
-	"business_needed_solutions/business_needed_solutions/report/pure_accounts_receivable_summary/pure_accounts_receivable_summary.py:696",
+	"business_needed_solutions/business_needed_solutions/report/pure_accounts_receivable_summary/pure_accounts_receivable_summary.py:676",
+	"business_needed_solutions/business_needed_solutions/report/pure_accounts_receivable_summary/pure_accounts_receivable_summary.py:677",
+	"business_needed_solutions/business_needed_solutions/report/pure_accounts_receivable_summary/pure_accounts_receivable_summary.py:701",
 }
 
 

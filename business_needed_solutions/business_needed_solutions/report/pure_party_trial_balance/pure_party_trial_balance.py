@@ -35,8 +35,9 @@ party over the same dates, and `purity_difference` the gap. A non-zero gap is no
 is party-tagged value sitting outside the receivable/payable accounts, and it is exactly what
 this report exists to surface.
 
-Ageing, when switched on, is netted the way "Pure Accounts Receivable Summary" already nets it:
-each bucket of the supplier side subtracted from the same bucket of the customer side, then
+Ageing is always shown, and netted the way "Pure Accounts Receivable Summary" already nets it:
+each side's own unallocated advances applied FIFO to its oldest dues first (always on, as in the
+summaries, with no switch), then each bucket of the supplier side subtracted from the same bucket of the customer side, then
 `redistribute_negative_ageing_buckets` applies any resulting negative FIFO against the oldest
 positive bucket. Both functions are imported from that report rather than reimplemented, so the
 app keeps one definition of netted ageing — if the convention changes there, it changes here.
@@ -81,7 +82,7 @@ def execute(filters=None):
 	balances = get_party_balances(filters, pure_accounts if filters.get("only_pure_accounts", 1) else None)
 	erpnext_balances = get_party_balances(filters, None) if filters.get("show_purity_check") else {}
 
-	ageing, ranges = get_party_ageing(filters) if filters.get("show_ageing") else ({}, [])
+	ageing, ranges = get_party_ageing(filters)
 
 	groups = build_link_groups(filters, set(balances) | set(erpnext_balances) | set(ageing))
 	data = build_rows(filters, balances, erpnext_balances, ageing, ranges, groups, precision, currency)
@@ -199,9 +200,9 @@ def get_party_ageing(filters):
 	"""{(party_type, party): {range1..rangeN, total_due, outstanding}} as at the To Date.
 
 	Struck through the same class "Pure Accounts Receivable Summary" uses, run once per side, so
-	a bucket here means exactly what a bucket means there — including `adjust_running_accounts`,
-	which applies a party's own unallocated advances FIFO to its oldest invoices before the two
-	sides are netted against each other.
+	a bucket here means exactly what a bucket means there — aged as at the To Date, with a party's
+	own unallocated advances applied FIFO to its oldest invoices (always on) before the two sides
+	are netted against each other.
 	"""
 	ranges = [r.strip() for r in (filters.get("ranges") or "30, 60, 90, 120").split(",") if r.strip()]
 	range_count = len(ranges) + 1
@@ -230,7 +231,6 @@ def get_party_ageing(filters):
 				"report_date": filters.to_date,
 				"ageing_based_on": filters.get("ageing_based_on") or "Due Date",
 				"range": ", ".join(ranges),
-				"adjust_running_accounts": filters.get("adjust_running_accounts", 1),
 				"party_type": party_type,
 				"party": [filters.party] if filters.get("party") else [],
 				"pure_party_accounts": accounts,
@@ -287,7 +287,7 @@ def _side_accounts(filters, account_type):
 	)
 
 
-def _net_ageing(members, ageing, ranges, filters, precision) -> dict:
+def _net_ageing(members, ageing, ranges, precision) -> dict:
 	"""Net a group's buckets the way Pure Accounts Receivable Summary nets them.
 
 	Bucket minus same bucket — but oriented to the side the group actually lands on. The two pure
@@ -323,9 +323,8 @@ def _net_ageing(members, ageing, ranges, filters, precision) -> dict:
 	row = {field: lead[field] - trail[field] for field in [*bucket_fields, "total_due"]}
 	row["ageing_side"] = _("Receivable") if receivable_leads else _("Payable")
 
-	# Default ON, matching the filter: without it a knocked-off pair keeps negative age bands.
-	if filters.get("adjust_running_accounts", 1):
-		redistribute_negative_ageing_buckets(row, bucket_fields)
+	# Always on: without it a knocked-off pair keeps negative age bands.
+	redistribute_negative_ageing_buckets(row, bucket_fields)
 
 	for field in [*bucket_fields, "total_due"]:
 		row[field] = flt(row[field], precision)
@@ -363,7 +362,7 @@ def build_rows(filters, balances, erpnext_balances, ageing, ranges, groups, prec
 	show_members = filters.get("show_members")
 	hide_zero = not filters.get("show_zero_balance")
 
-	data, totals = [], _blank_totals(currency, ranges if filters.get("show_ageing") else None)
+	data, totals = [], _blank_totals(currency, ranges)
 	for group_key in sorted(grouped, key=lambda k: (k[0], k[1])):
 		members = grouped[group_key]
 		row = _aggregate(members, precision)
@@ -401,19 +400,18 @@ def build_rows(filters, balances, erpnext_balances, ageing, ranges, groups, prec
 				row["erpnext_closing"] - (row["closing_debit"] - row["closing_credit"]), precision
 			)
 
-		if filters.get("show_ageing"):
-			row.update(_net_ageing(members, ageing, ranges, filters, precision))
-			# Open invoices against the account balance, compared in one signed frame: ageing is a
-			# magnitude on its own side, the trial balance is Dr less Cr. They measure different
-			# things, so a gap is information rather than an error — unposted advances, a
-			# journal-only balance, or a payment on account never allocated to an invoice all
-			# land here.
-			signed_due = flt(row.get("total_due"))
-			if row.get("ageing_side") == _("Payable"):
-				signed_due = -signed_due
-			row["total_due_vs_closing"] = flt(
-				signed_due - (row["closing_debit"] - row["closing_credit"]), precision
-			)
+		row.update(_net_ageing(members, ageing, ranges, precision))
+		# Open invoices against the account balance, compared in one signed frame: ageing is a
+		# magnitude on its own side, the trial balance is Dr less Cr. They measure different
+		# things, so a gap is information rather than an error — unposted advances, a
+		# journal-only balance, or a payment on account never allocated to an invoice all
+		# land here.
+		signed_due = flt(row.get("total_due"))
+		if row.get("ageing_side") == _("Payable"):
+			signed_due = -signed_due
+		row["total_due_vs_closing"] = flt(
+			signed_due - (row["closing_debit"] - row["closing_credit"]), precision
+		)
 
 		data.append(row)
 		for field in totals:
@@ -673,8 +671,7 @@ def get_columns(filters, ranges=None) -> list:
 			},
 		]
 
-	if filters.get("show_ageing"):
-		columns += _ageing_columns(ranges or [])
+	columns += _ageing_columns(ranges or [])
 
 	columns.append(
 		{
