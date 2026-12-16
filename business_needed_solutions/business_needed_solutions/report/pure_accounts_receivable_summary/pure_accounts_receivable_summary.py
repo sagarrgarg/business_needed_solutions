@@ -4,12 +4,20 @@
 
 import frappe
 from frappe import _, scrub
+from frappe.query_builder.functions import Sum
 from frappe.utils import cint, flt, getdate
 from urllib.parse import quote
 from erpnext.accounts.party import get_partywise_advanced_payment_amount
 from erpnext.accounts.report.accounts_receivable.accounts_receivable import ReceivablePayableReport
 from erpnext.accounts.utils import get_currency_precision, get_party_types_from_account_type
 from erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts import get_customers_based_on_sales_person
+
+from business_needed_solutions.business_needed_solutions.pure_party import (
+	SIDE_PARTY_TYPE,
+	get_internal_branch_accounts,
+	get_pure_accounts,
+	link_groups,
+)
 
 def get_fiscal_year_dates(report_date, company):
 	report_date = frappe.utils.getdate(report_date)
@@ -187,93 +195,34 @@ def redistribute_negative_ageing_buckets(row, ageing_bucket_fields):
 	row["total_due"] = sum(flt(row.get(f, 0.0)) for f in ageing_bucket_fields)
 
 
+SIDE_ARGS = {
+	"Receivable": {"account_type": "Receivable", "naming_by": ["Selling Settings", "cust_master_name"]},
+	"Payable": {"account_type": "Payable", "naming_by": ["Buying Settings", "supp_master_name"]},
+}
+OTHER_SIDE = {"Receivable": "Payable", "Payable": "Receivable"}
+
+# Amount fields a Party Link group sums onto one row (ageing buckets are added from the columns).
+NETTED_FIELDS = ["invoiced", "paid", "credit_note", "outstanding", "total_due", "future_amount", "opening"]
+
+# Below this a netted outstanding is nothing left to show.
+ZERO = 0.009
+
+
 def execute(filters=None):
-	args = {
-		"account_type": "Receivable",
-		"naming_by": ["Selling Settings", "cust_master_name"],
-	}
-
-	secondary_args = {
-		"account_type": "Payable",
-		"naming_by": ["Buying Settings", "supp_master_name"],
-	}
-
-	report_date = filters.get("report_date") or frappe.utils.today()
-	company = filters.get("company") or frappe.defaults.get_global_default("company")
-	from_date, to_date = get_fiscal_year_dates(report_date, company)
+	filters = frappe._dict(filters or {})
 
 	# Get customers based on sales person if filter is applied
-	customers = []
+	customers = None
 	if filters.get("sales_person"):
-		customers = [d.name for d in get_customers_based_on_sales_person(filters.get("sales_person"))]
+		customers = {d.name for d in get_customers_based_on_sales_person(filters.get("sales_person"))}
 		if not customers:
 			return [], []
 
-	# Prepare filters for secondary (Payable) run - map Customer filters to Supplier filters
-	secondary_filters = frappe._dict(filters.copy())
-	secondary_filters.party_type = "Supplier"
-	secondary_filters.party = []
-
-	if filters.get("party_type") == "Customer" and filters.get("party"):
-		party_links = frappe.get_all(
-			"Party Link",
-			fields=["primary_party", "primary_role", "secondary_party", "secondary_role"],
-		)
-		mapped_suppliers = set()
-		for pl in party_links:
-			# Customer (primary) -> Supplier (secondary)
-			if pl.secondary_role == "Supplier" and pl.primary_party in filters["party"]:
-				mapped_suppliers.add(pl.secondary_party)
-			# Supplier (primary) -> Customer (secondary) where the customer is selected
-			if pl.primary_role == "Supplier" and pl.secondary_party in filters["party"]:
-				mapped_suppliers.add(pl.primary_party)
-
-		secondary_filters.party = list(mapped_suppliers)
-
-	# 1. Get columns & data for Receivable (main) and Payable (secondary).
-	main_columns, main_data = AccountsReceivablePayableSummary(filters).run(args)
-	secondary_columns, secondary_data = AccountsReceivablePayableSummary(secondary_filters).run(secondary_args)
-
-	# Filter main_data based on customers if sales person filter is applied
-	if customers:
-		main_data = [d for d in main_data if d.get("party") in customers]
+	columns, data = get_pure_side(filters, "Receivable", restrict_to=customers)
 
 	# Add city column if add_customer_cities is checked
 	if filters.get("add_customer_cities"):
-		main_columns.append({
-			"label": _("City"),
-			"fieldname": "city",
-			"fieldtype": "Data",
-			"width": 120
-		})
-		
-		# Get customer cities
-		customer_cities = {}
-		customer_list = [d.get("party") for d in main_data if d.get("party_type") == "Customer"]
-		if customer_list:
-			customer_addresses = frappe.get_all(
-				"Customer",
-				fields=["name", "customer_primary_address"],
-				filters={"name": ["in", customer_list]}
-			)
-			
-			address_list = [d.customer_primary_address for d in customer_addresses if d.customer_primary_address]
-			if address_list:
-				addresses = frappe.get_all(
-					"Address",
-					fields=["name", "city"],
-					filters={"name": ["in", address_list]}
-				)
-				address_city_map = {d.name: d.city for d in addresses}
-				
-				for customer in customer_addresses:
-					if customer.customer_primary_address:
-						customer_cities[customer.name] = address_city_map.get(customer.customer_primary_address, "")
-			
-			# Add city to main_data
-			for row in main_data:
-				if row.get("party_type") == "Customer":
-					row["city"] = customer_cities.get(row.get("party"), "")
+		add_city_column(columns, data, "Customer")
 
 	# Add sales person column if add_sales_person is checked.
 	# Source is the Customer's own Sales Team child table (not the transaction-level
@@ -281,17 +230,17 @@ def execute(filters=None):
 	if filters.get("add_sales_person"):
 		# Place it just before the Party / Customer Name columns
 		party_index = next(
-			(i for i, col in enumerate(main_columns) if col.get("fieldname") == "party"),
-			len(main_columns),
+			(i for i, col in enumerate(columns) if col.get("fieldname") == "party"),
+			len(columns),
 		)
-		main_columns.insert(party_index, {
+		columns.insert(party_index, {
 			"label": _("Sales Person"),
 			"fieldname": "customer_sales_person",
 			"fieldtype": "Data",
 			"width": 160,
 		})
 
-		customer_list = [d.get("party") for d in main_data if d.get("party_type") == "Customer"]
+		customer_list = [d.get("party") for d in data if d.get("party_type") == "Customer"]
 		sales_person_map = {}
 		if customer_list:
 			sales_team_rows = frappe.get_all(
@@ -308,337 +257,240 @@ def execute(filters=None):
 				if r.sales_person not in persons:
 					persons.append(r.sales_person)
 
-		for row in main_data:
+		for row in data:
 			if row.get("party_type") == "Customer":
 				row["customer_sales_person"] = ", ".join(sales_person_map.get(row.get("party"), []))
 
-	# 2. Convert main_data and secondary_data to dictionaries keyed by 'party'.
-	main_dict = {}
-	for row in main_data:
-		party = row.get("party")
-		if party:
-			main_dict[party] = row
+	return columns, data
 
-	secondary_dict = {}
-	for row in secondary_data:
-		party = row.get("party")
-		if party:
-			secondary_dict[party] = row
 
-	# 3. Identify common parties (appear in both AR and AP)
-	common_parties = set(main_dict.keys()) & set(secondary_dict.keys())
+def get_pure_side(filters, account_type, restrict_to=None):
+	"""One pure summary: the parties of its side, each Party Link group netted onto one row.
 
-	# 4. Gather Party Link information:
-	#    - primary_map: maps primary_party -> [secondary_party1, ...]
-	#    - skip_set: all secondary_party, to be skipped entirely.
-	party_links = frappe.get_all(
-		"Party Link",
-		fields=["primary_party", "primary_role", "secondary_party", "secondary_role"],
+	Together the Receivable and the Payable summary print Pure Party Trial Balance line for line,
+	because all three read the same accounts (BNS internal branch pair left out), the same parties
+	(Customers on this side, Suppliers on that one) and the same Party Link groups from `pure_party`.
+	A group with parties on both sides is shown once, on the side its net lands on. A group with
+	parties on one side only stays on that side, a negative row being an advance.
+
+	`restrict_to` keeps only these parties of this side (the Sales Person filter).
+	"""
+	company = filters.get("company") or frappe.defaults.get_global_default("company")
+	own_type = filters.get("party_type") or SIDE_PARTY_TYPE[account_type]
+	other_side = OTHER_SIDE[account_type]
+	other_type = SIDE_PARTY_TYPE[other_side]
+
+	columns, own_data = AccountsReceivablePayableSummary(frappe._dict(filters, party_type=own_type)).run(
+		SIDE_ARGS[account_type]
 	)
+	own_rows = {
+		(own_type, row.party): row
+		for row in own_data
+		if row.get("party") and (restrict_to is None or row.party in restrict_to)
+	}
 
-	primary_map = {}
-	skip_set = set()
+	# Party Links join Customers and Suppliers only; an Employee run has no other side.
+	other_rows = {}
+	if own_type == SIDE_PARTY_TYPE[account_type]:
+		other_parties = None
+		if filters.get("party"):
+			selected = [(own_type, party) for party in filters.party]
+			graph = link_groups(selected)
+			roots = {graph[key] for key in selected}
+			other_parties = [key[1] for key, root in graph.items() if root in roots and key[0] == other_type]
 
-	for pl in party_links:
-		primary = pl.primary_party
-		secondary = pl.secondary_party
+		if other_parties is None or other_parties:
+			other_filters = frappe._dict(filters, party_type=other_type, party=other_parties or [])
+			_columns, other_data = AccountsReceivablePayableSummary(other_filters).run(SIDE_ARGS[other_side])
+			other_rows = {(other_type, row.party): row for row in other_data if row.get("party")}
 
-		if primary not in primary_map:
-			primary_map[primary] = []
-		primary_map[primary].append(secondary)
+	groups = link_groups(set(own_rows) | set(other_rows))
 
-		skip_set.add(secondary)
-
-	# 5. Define numeric fields to net (non-ageing)
-	numeric_fields = [
-		"invoiced",
-		"paid",
-		"credit_note",
-		"outstanding",
-		"total_due",
-		"future_amount",
-		"opening",
-	]
-
+	fields = list(NETTED_FIELDS)
 	if filters.get("show_gl_balance"):
-		numeric_fields.extend(["gl_balance", "diff"])
-
+		fields += ["gl_balance", "diff"]
 	if filters.get("show_future_payments"):
-		numeric_fields.append("remaining_balance")
+		fields.append("remaining_balance")
+	ageing_fields = [c["fieldname"] for c in columns if (c.get("fieldname") or "").startswith("range")]
+	precision = get_currency_precision() or 2
 
-	# Ageing buckets (range1, range2, ...) taken directly from columns
-	ageing_bucket_fields = [
-		col.get("fieldname")
-		for col in main_columns
-		if col.get("fieldname", "").startswith("range")
+	sides = {}
+	for key in own_rows:
+		sides.setdefault(groups.get(key, key), ([], []))[0].append(key)
+	for key in other_rows:
+		sides.setdefault(groups.get(key, key), ([], []))[1].append(key)
+
+	data, roots = [], []
+	for root, (own_keys, other_keys) in sides.items():
+		if not own_keys:
+			continue  # only the other side carries this group: the other summary shows it
+
+		row = _net_group(own_keys, other_keys, own_rows, other_rows, fields + ageing_fields, precision)
+		outstanding = flt(row.get("outstanding"))
+		if other_keys and outstanding < -ZERO:
+			continue  # the group nets onto the other side: the other summary shows it
+		if abs(outstanding) <= ZERO:
+			continue
+
+		if filters.get("adjust_running_accounts"):
+			redistribute_negative_ageing_buckets(row, ageing_fields)
+		data.append(row)
+		roots.append(root)
+
+	_add_invoice_amounts(data, roots, groups, company, filters)
+	_add_party_gl_links(data, account_type, company, filters)
+	return _with_pure_columns(columns), data
+
+
+def _net_group(own_keys, other_keys, own_rows, other_rows, fields, precision):
+	"""The group's row: its lead party's row, plus its other parties on this side, less its parties
+	on the other side."""
+	lead = min(own_keys, key=lambda key: key[1])
+	row = frappe._dict(own_rows[lead])
+
+	partners = [(own_rows[key], 1) for key in own_keys if key != lead]
+	partners += [(other_rows[key], -1) for key in other_keys]
+	for partner, sign in partners:
+		for field in fields:
+			row[field] = flt(row.get(field)) + sign * flt(partner.get(field))
+	for field in fields:
+		row[field] = flt(row.get(field), precision)
+
+	others = sorted(key for key in own_keys + other_keys if key != lead)
+	if others:
+		row.secondary_party = ", ".join(key[1] for key in others)
+		row.secondary_party_type = ", ".join(dict.fromkeys(key[0] for key in others))
+	return row
+
+
+def _add_invoice_amounts(data, roots, groups, company, filters):
+	"""Invoiced Amount (Sales Invoices, incl. credit notes) and Received Invoice Amount (Purchase
+	Invoices, incl. debit notes) of every party in the row's Party Link group — linked parties with
+	nothing outstanding included."""
+	members = {}
+	for key, root in groups.items():
+		members.setdefault(root, []).append(key)
+
+	row_members = [members.get(root, []) for root in roots]
+	customers = {key[1] for keys in row_members for key in keys if key[0] == "Customer"}
+	suppliers = {key[1] for keys in row_members for key in keys if key[0] == "Supplier"}
+
+	report_date = filters.get("report_date") or frappe.utils.today()
+	sold = get_customer_invoice_and_paid_amounts(
+		list(customers), company, report_date, filters.get("show_future_payments", 0), filters.get("from_date")
+	)
+	bought = get_supplier_invoice_and_received_amounts(
+		list(suppliers), company, report_date, filters.get("show_future_payments", 0), filters.get("from_date")
+	)
+
+	for row, keys in zip(data, row_members):
+		row["invoiced_amount"] = flt(
+			sum(sold.get(key[1], {}).get("invoiced_amount", 0.0) for key in keys if key[0] == "Customer")
+		)
+		row["received_invoice_amount"] = flt(
+			sum(bought.get(key[1], {}).get("received_invoice_amount", 0.0) for key in keys if key[0] == "Supplier")
+		)
+
+
+def _add_party_gl_links(data, account_type, company, filters):
+	"""A button per row opening Party GL for the row's party on this side's pure accounts."""
+	report_date = filters.get("report_date") or frappe.utils.today()
+	from_date, to_date = get_fiscal_year_dates(report_date, company)
+	accounts = get_pure_accounts(
+		company, (account_type,), include_internal=filters.get("include_internal_accounts")
+	)
+	account_filter = quote(",".join(accounts)) if accounts else "undefined"
+
+	for row in data:
+		party = row.get("party")
+		party_name = row.get("party_name") or party
+		gl_url = f"/app/query-report/Party%20GL?company={quote(company)}&from_date={quote(str(from_date))}&to_date={quote(str(to_date))}&account={account_filter}&party=%5B%22{quote(party)}%22%5D&party_name={quote(party_name)}&group_by=Group+by+Voucher+%28Consolidated%29&project=undefined&include_dimensions=1&include_default_book_entries=1"
+		row["party_gl_link"] = f'<a href="{gl_url}" target="_blank" class="btn btn-xs btn-default">GL: {party_name}</a>'
+
+
+def _with_pure_columns(columns):
+	"""Party GL, Secondary Party and Secondary Party Type at the end; the two invoice amounts right
+	after Opening Balance."""
+	columns.append({"label": "Party GL", "fieldname": "party_gl_link", "fieldtype": "HTML", "width": 200})
+	columns.append({"label": "Secondary Party", "fieldname": "secondary_party", "fieldtype": "Data", "width": 140})
+	columns.append({
+		"label": "Secondary Party Type",
+		"fieldname": "secondary_party_type",
+		"fieldtype": "Data",
+		"width": 120,
+	})
+
+	amount_columns = [
+		{"label": _("Received Invoice Amount"), "fieldname": "received_invoice_amount", "fieldtype": "Currency", "width": 150},
+		{"label": _("Invoiced Amount"), "fieldname": "invoiced_amount", "fieldtype": "Currency", "width": 150},
 	]
-	ageing_bucket_fields = [f for f in ageing_bucket_fields if f]
-
-	# 5a. Build mapping of customer parties to their linked supplier parties
-	# and get supplier invoice/received amounts for those suppliers
-	customer_to_supplier_map = {}
-	supplier_parties_to_query = set()
-	
-	for pl in party_links:
-		# If secondary_role is Supplier, then primary_party (Customer) is linked to a supplier
-		if pl.secondary_role == "Supplier":
-			customer_to_supplier_map[pl.primary_party] = pl.secondary_party
-			supplier_parties_to_query.add(pl.secondary_party)
-		# If primary_role is Supplier, then secondary_party (Customer) is linked to a supplier
-		if pl.primary_role == "Supplier":
-			customer_to_supplier_map[pl.secondary_party] = pl.primary_party
-			supplier_parties_to_query.add(pl.primary_party)
-	
-	# Also include common parties - they are both customer and supplier
-	for party in common_parties:
-		customer_to_supplier_map[party] = party
-		supplier_parties_to_query.add(party)
-	
-	# Get supplier amounts keyed by supplier party
-	supplier_amounts_by_supplier = {}
-	if supplier_parties_to_query:
-		supplier_amounts_by_supplier = get_supplier_invoice_and_received_amounts(
-			list(supplier_parties_to_query),
-			company,
-			report_date,
-			filters.get("show_future_payments", 0),
-			filters.get("from_date")
-		)
-	
-	# Map supplier amounts back to customer parties
-	supplier_amounts = {}
-	for customer_party, supplier_party in customer_to_supplier_map.items():
-		if supplier_party in supplier_amounts_by_supplier:
-			supplier_amounts[customer_party] = supplier_amounts_by_supplier[supplier_party]
-	
-	# 5b. Get customer invoice and paid amounts for all customer parties
-	customer_parties_to_query = list(main_dict.keys())
-	customer_amounts = {}
-	if customer_parties_to_query:
-		customer_amounts = get_customer_invoice_and_paid_amounts(
-			customer_parties_to_query,
-			company,
-			report_date,
-			filters.get("show_future_payments", 0),
-			filters.get("from_date")
-		)
-
-	# 6. Build the final data with new logic:
-	#    - For common parties: categorize by net balance (debit -> Receivable, credit -> Payable)
-	#    - For Party Links: still apply netting but respect net balance categorization
-	final_data = []
-	processed_common_parties = set()
-	
-	for party, row in main_dict.items():
-		# Check if this party is a common party (both Customer and Supplier)
-		is_common_party = party in common_parties
-		
-		if is_common_party:
-			# Calculate net balance: AR outstanding - AP outstanding
-			ar_outstanding = flt(row.get("outstanding", 0.0))
-			ap_outstanding = flt(secondary_dict[party].get("outstanding", 0.0))
-			net_balance = ar_outstanding - ap_outstanding
-			
-			# Only show in Receivable if net balance is positive (debit)
-			if net_balance <= 0:
-				processed_common_parties.add(party)
-				continue  # Skip this party, it will appear in Payable report
-			
-			# Net balance is positive, show in Receivable
-			# Make a copy so we don't overwrite main_dict
-			updated_row = row.copy()
-			
-			sec_row = secondary_dict[party]
-			updated_row["secondary_party_type"] = sec_row["party_type"]
-			updated_row["secondary_party"] = sec_row["party"]
-			updated_row["is_common_party"] = True
-			
-			for fieldname in numeric_fields:
-				updated_row[fieldname] = (
-					flt(updated_row.get(fieldname, 0.0)) 
-					- flt(sec_row.get(fieldname, 0.0))
-				)
-
-			for fieldname in ageing_bucket_fields:
-				updated_row[fieldname] = (
-					flt(updated_row.get(fieldname, 0.0)) 
-					- flt(sec_row.get(fieldname, 0.0))
-				)
-			
-			processed_common_parties.add(party)
-		else:
-			# Not a common party, apply existing Party Link logic
-			# Make a copy so we don't overwrite main_dict
-			updated_row = row.copy()
-			was_netted = False
-
-			# Check if party is a secondary party in Party Link
-			if party in skip_set:
-				# Secondary party: find its primary party and net against it
-				primary_party_for_secondary = None
-				for primary_party, secondary_list in primary_map.items():
-					if party in secondary_list:
-						primary_party_for_secondary = primary_party
-						break
-
-				if primary_party_for_secondary:
-					# Check if primary party exists in main_dict (same report type)
-					if primary_party_for_secondary in main_dict:
-						# Primary party is in this report, skip secondary (it will be netted into primary)
-						continue
-					else:
-						# Primary party is not in this report — check opposite side
-						if primary_party_for_secondary in secondary_dict:
-							primary_row = secondary_dict[primary_party_for_secondary]
-							updated_row["secondary_party_type"] = primary_row["party_type"]
-							updated_row["secondary_party"] = primary_party_for_secondary
-							for fieldname in numeric_fields:
-								updated_row[fieldname] = (
-									flt(updated_row.get(fieldname, 0.0))
-									- flt(primary_row.get(fieldname, 0.0))
-								)
-
-							for fieldname in ageing_bucket_fields:
-								updated_row[fieldname] = (
-									flt(updated_row.get(fieldname, 0.0))
-									- flt(primary_row.get(fieldname, 0.0))
-								)
-							was_netted = True
-
-			# For primary parties: net against their secondary parties
-			if party in primary_map:
-				for secondary_party in primary_map[party]:
-					if secondary_party in processed_common_parties:
-						continue
-
-					if secondary_party in secondary_dict:
-						sec_row = secondary_dict[secondary_party]
-						updated_row["secondary_party_type"] = sec_row["party_type"]
-						updated_row["secondary_party"] = sec_row["party"]
-						for fieldname in numeric_fields:
-							updated_row[fieldname] = (
-								flt(updated_row.get(fieldname, 0.0))
-								- flt(sec_row.get(fieldname, 0.0))
-							)
-
-						for fieldname in ageing_bucket_fields:
-							updated_row[fieldname] = (
-								flt(updated_row.get(fieldname, 0.0))
-								- flt(sec_row.get(fieldname, 0.0))
-							)
-						was_netted = True
-
-			# Direction guard for Party Link-netted parties (mirrors common-party
-			# guard at line ~406). After netting, if outstanding went negative the
-			# balance is payable — skip from this Receivable report; the Payable
-			# report will show it with positive outstanding.
-			# Standalone advances (was_netted=False) are NOT affected.
-			if was_netted and flt(updated_row.get("outstanding", 0.0)) < -0.009:
-				continue
-
-		# Include parties with a non-zero outstanding.
-		# Standalone customers with negative outstanding (pure advance /
-		# credit notes > invoices) are kept - they have no supplier mirror
-		# so dropping them would hide them from both reports.
-		if abs(flt(updated_row.get("outstanding", 0.0))) > 0.009:
-			if filters.get("adjust_running_accounts"):
-				redistribute_negative_ageing_buckets(updated_row, ageing_bucket_fields)
-
-			party_name = updated_row.get("party_name") or party
-			
-			# Get Receivable accounts to filter Party GL by account_type
-			receivable_accounts = frappe.get_all(
-				"Account",
-				filters={"account_type": "Receivable", "company": company},
-				pluck="name"
-			)
-			account_filter = quote(",".join(receivable_accounts)) if receivable_accounts else "undefined"
-			
-			gl_url = f"/app/query-report/Party%20GL?company={quote(company)}&from_date={quote(str(from_date))}&to_date={quote(str(to_date))}&account={account_filter}&party=%5B%22{quote(party)}%22%5D&party_name={quote(party_name)}&group_by=Group+by+Voucher+%28Consolidated%29&project=undefined&include_dimensions=1&include_default_book_entries=1"
-			button_html = f'<a href="{gl_url}" target="_blank" class="btn btn-xs btn-default">GL: {party_name}</a>'
-
-			updated_row["party_gl_link"] = button_html
-			
-			# Add the 2 new columns:
-			# 1. Received Invoice Amount (if party linked to supplier, then supplier's received invoice including debit note)
-			updated_row["received_invoice_amount"] = flt(supplier_amounts.get(party, {}).get("received_invoice_amount", 0.0))
-			
-			# 2. Invoiced Amount (Invoices we sent to customer incl credit note)
-			updated_row["invoiced_amount"] = flt(customer_amounts.get(party, {}).get("invoiced_amount", 0.0))
-			
-			final_data.append(updated_row)
-
-	main_columns.append(
-		{
-			"label": "Party GL",
-			"fieldname": "party_gl_link",
-			"fieldtype": "HTML",
-			"width": 200,
-		}
-	)
-
-	main_columns.append(
-		{
-			"label": "Secondary Party",
-			"fieldname": "secondary_party",
-			"fieldtype": "Data",
-			"width": 140,
-		}
-	)
-
-	main_columns.append(
-		{
-			"label": "Secondary Party Type",
-			"fieldname": "secondary_party_type",
-			"fieldtype": "Data",
-			"width": 120,
-		}
-	)
-	
-	# Find the index of "Opening Balance" column and insert the 2 new columns after it
-	opening_balance_index = None
-	for i, col in enumerate(main_columns):
-		if col.get("fieldname") == "opening":
-			opening_balance_index = i
-			break
-	
-	# Add the 2 new columns right after Opening Balance
-	if opening_balance_index is not None:
-		insert_index = opening_balance_index + 1
-		main_columns.insert(insert_index, {
-			"label": _("Received Invoice Amount"),
-			"fieldname": "received_invoice_amount",
-			"fieldtype": "Currency",
-			"width": 150,
-		})
-		main_columns.insert(insert_index + 1, {
-			"label": _("Invoiced Amount"),
-			"fieldname": "invoiced_amount",
-			"fieldtype": "Currency",
-			"width": 150,
-		})
-	else:
+	opening_index = next((i for i, col in enumerate(columns) if col.get("fieldname") == "opening"), None)
+	if opening_index is None:
 		# Fallback: add at the end if opening balance not found
-		main_columns.append({
-			"label": _("Received Invoice Amount"),
-			"fieldname": "received_invoice_amount",
-			"fieldtype": "Currency",
-			"width": 150,
-		})
-		main_columns.append({
-			"label": _("Invoiced Amount"),
-			"fieldname": "invoiced_amount",
-			"fieldtype": "Currency",
-			"width": 150,
-		})
-	
-	return main_columns, final_data
+		columns.extend(amount_columns)
+	else:
+		columns[opening_index + 1 : opening_index + 1] = amount_columns
+	return columns
+
+
+def add_city_column(columns, data, party_type):
+	"""City of each row party's primary address, just before the Party GL column."""
+	gl_index = next((i for i, col in enumerate(columns) if col.get("fieldname") == "party_gl_link"), len(columns))
+	columns.insert(gl_index, {"label": _("City"), "fieldname": "city", "fieldtype": "Data", "width": 120})
+
+	address_field = "customer_primary_address" if party_type == "Customer" else "supplier_primary_address"
+	parties = [row.get("party") for row in data if row.get("party_type") == party_type]
+	party_address = {}
+	if parties:
+		party_address = {
+			d.name: d.get(address_field)
+			for d in frappe.get_all(party_type, fields=["name", address_field], filters={"name": ["in", parties]})
+		}
+
+	address_city = {}
+	addresses = [address for address in party_address.values() if address]
+	if addresses:
+		address_city = {
+			d.name: d.city for d in frappe.get_all("Address", fields=["name", "city"], filters={"name": ["in", addresses]})
+		}
+
+	for row in data:
+		if row.get("party_type") == party_type:
+			row["city"] = address_city.get(party_address.get(row.get("party")), "") or ""
+
+
+class PureReceivablePayableReport(ReceivablePayableReport):
+	"""ERPNext's AR/AP engine on the pure accounts only.
+
+	ERPNext reads every account of the type. This leaves the BNS internal branch debtor/creditor
+	pair out (unless `include_internal_accounts`), so the summaries add up to Pure Party Trial
+	Balance, and takes `pure_party_accounts` to narrow the run to chosen accounts. ERPNext's own
+	`party_account` filter is not used for that: it switches every amount to the account's currency.
+	"""
+
+	def add_common_filters(self):
+		super().add_common_filters()
+		if self.filters.get("pure_party_accounts"):
+			self.qb_selection_filter.append(self.ple.account.isin(self.filters.pure_party_accounts))
+		if not self.filters.get("include_internal_accounts"):
+			internal = get_internal_branch_accounts()
+			if internal:
+				self.qb_selection_filter.append(self.ple.account.notin(internal))
 
 
 class AccountsReceivablePayableSummary(ReceivablePayableReport):
 	def run(self, args):
 		self.account_type = args.get("account_type")
-		self.party_type = get_party_types_from_account_type(self.account_type)
+		# Pure: Customers on the receivable side, Suppliers on the payable side, unless the caller
+		# asked for another party type. ERPNext's default (every party type of the account type)
+		# would put Employee and Shareholder balances on a payable account into a supplier report.
+		if not self.filters.get("party_type"):
+			self.filters.party_type = SIDE_PARTY_TYPE.get(self.account_type)
+		self.party_type = (
+			[self.filters.party_type]
+			if self.filters.get("party_type")
+			else get_party_types_from_account_type(self.account_type)
+		)
 		self.party_naming_by = frappe.db.get_value(args.get("naming_by")[0], None, args.get("naming_by")[1])
 		self.get_columns()
 		self.get_data(args)
@@ -646,7 +498,7 @@ class AccountsReceivablePayableSummary(ReceivablePayableReport):
 
 	def get_data(self, args):
 		self.data = []
-		self.accounting_entries = ReceivablePayableReport(self.filters).run(args)[1]
+		self.accounting_entries = PureReceivablePayableReport(self.filters).run(args)[1]
 		self.currency_precision = get_currency_precision() or 2
 
 		self.get_party_total(args)
@@ -655,19 +507,27 @@ class AccountsReceivablePayableSummary(ReceivablePayableReport):
 			self.adjust_ageing_fifo()
 
 		if self.filters.show_gl_balance:
-			gl_balance_map = get_gl_balance(self.filters.report_date, self.filters.company, self.account_type)
+			gl_balance_map = get_gl_balance(
+				self.filters.report_date,
+				self.filters.company,
+				self.account_type,
+				party_type=self.party_type,
+				include_internal=self.filters.get("include_internal_accounts"),
+			)
 
 		# Calculate opening balances
 		# For Receivable (Asset): debit - credit (positive = customer owes us)
 		# For Payable (Liability): credit - debit (positive = we owe supplier)
 		opening_balances = {}
 		if self.filters.get("from_date"):
+			# The same accounts the outstanding is read from: internal branch pair left out.
+			accounts = get_pure_accounts(
+				self.filters.company,
+				(self.account_type,),
+				chosen=self.filters.get("pure_party_accounts"),
+				include_internal=self.filters.get("include_internal_accounts"),
+			)
 			for party_type in self.party_type:
-				accounts = frappe.get_all(
-					"Account",
-					filters={"account_type": self.account_type, "company": self.filters.company},
-					pluck="name"
-				)
 				if not accounts:
 					continue
 
@@ -917,37 +777,40 @@ class AccountsReceivablePayableSummary(ReceivablePayableReport):
 			)
 
 
-def get_gl_balance(report_date, company, account_type):
+def get_gl_balance(report_date, company, account_type, party_type=None, include_internal=False):
 	"""
 	Get GL balance for parties filtered by account_type.
 	For Receivable (Asset): debit - credit (positive = customer owes us)
 	For Payable (Liability): credit - debit (positive = we owe supplier)
+
+	Read from the same accounts and party types as the outstanding beside it (BNS internal branch
+	pair left out), so Difference shows only Payment Ledger against General Ledger, and GL Balance
+	is the Pure Party Trial Balance closing of the party.
 	"""
-	# Get accounts of the specified account_type
-	accounts = frappe.get_all(
-		"Account",
-		filters={"account_type": account_type, "company": company},
-		pluck="name"
-	)
-	
+	accounts = get_pure_accounts(company, (account_type,), include_internal=include_internal)
+
 	if not accounts:
 		return frappe._dict()
-	
+
+	party_types = list(party_type) if isinstance(party_type, (list, tuple)) else [party_type] if party_type else []
+
 	# Compute net via a single (debit - credit) formula, flip sign in Python
 	# for Payable accounts. Keeps the SQL free of f-string interpolation.
-	balance_data = frappe.db.sql(
-		"""
-		SELECT party, SUM(debit) - SUM(credit) AS balance
-		FROM `tabGL Entry`
-		WHERE posting_date <= %s
-		  AND account IN %s
-		  AND company = %s
-		  AND is_cancelled = 0
-		GROUP BY party
-		""",
-		(report_date, tuple(accounts), company),
-		as_dict=1,
+	gle = frappe.qb.DocType("GL Entry")
+	query = (
+		frappe.qb.from_(gle)
+		.select(gle.party, (Sum(gle.debit) - Sum(gle.credit)).as_("balance"))
+		.where(
+			(gle.posting_date <= report_date)
+			& (gle.account.isin(accounts))
+			& (gle.company == company)
+			& (gle.is_cancelled == 0)
+		)
+		.groupby(gle.party)
 	)
+	if party_types:
+		query = query.where(gle.party_type.isin(party_types))
+	balance_data = query.run(as_dict=True)
 
 	sign = -1 if account_type == "Payable" else 1
 	return frappe._dict([(d.party, sign * flt(d.balance)) for d in balance_data if d.party])

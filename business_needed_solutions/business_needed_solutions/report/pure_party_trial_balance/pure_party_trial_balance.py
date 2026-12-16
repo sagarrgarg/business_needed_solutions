@@ -24,6 +24,12 @@ those three:
   * Linked customer/supplier pairs knocked off into a single net row, so a party you both buy
      from and sell to shows what is actually settleable.
 
+With the default filters, "Pure Accounts Receivable Summary" and "Pure Accounts Payable Summary"
+together print this report line for line: each line is one row of one summary with the same net
+(a Dr line is a positive receivable or a negative payable, a Cr line the reverse), so the summaries'
+Dr and Cr add up to the closing Dr and Cr here. All three read the accounts, the party types and the
+Party Link groups from `pure_party`; tests/test_pure_party_tie_out.py holds them to it.
+
 The `erpnext_closing` column carries what "Trial Balance for Party" would print for the same
 party over the same dates, and `purity_difference` the gap. A non-zero gap is not an error — it
 is party-tagged value sitting outside the receivable/payable accounts, and it is exactly what
@@ -47,12 +53,18 @@ from frappe import _
 from frappe.query_builder.functions import Sum
 from frappe.utils import cint, flt, getdate
 
+from business_needed_solutions.business_needed_solutions.pure_party import (
+	PARTY_TYPES,
+	lead_party,
+	link_groups,
+)
+from business_needed_solutions.business_needed_solutions.pure_party import (
+	get_pure_accounts as pure_accounts_of,
+)
 from business_needed_solutions.business_needed_solutions.report.pure_accounts_receivable_summary.pure_accounts_receivable_summary import (
 	AccountsReceivablePayableSummary,
 	redistribute_negative_ageing_buckets,
 )
-
-PARTY_TYPES = ("Customer", "Supplier")
 
 
 def execute(filters=None):
@@ -93,50 +105,14 @@ def get_pure_accounts(filters) -> list:
 	"""Receivable and Payable accounts of the company, less the BNS internal branch pair.
 
 	An internal branch debtor/creditor balance is one arm of the company owing the other, which
-	is why it is dropped here even though its account_type is Receivable/Payable.
+	is why it is dropped here even though its account_type is Receivable/Payable. The rule lives in
+	`pure_party`, shared with the Pure AR/AP summaries so the three reports tie line by line.
 	"""
-	accounts = frappe.get_all(
-		"Account",
-		filters={
-			"company": filters.company,
-			"account_type": ("in", ("Receivable", "Payable")),
-			"is_group": 0,
-		},
-		pluck="name",
+	return pure_accounts_of(
+		filters.company,
+		chosen=filters.get("account"),
+		include_internal=filters.get("include_internal_accounts"),
 	)
-
-	if filters.get("account"):
-		chosen = filters.get("account")
-		chosen = chosen if isinstance(chosen, (list, tuple)) else [chosen]
-		accounts = [a for a in accounts if a in set(chosen)]
-
-	if not filters.get("include_internal_accounts"):
-		for account in get_internal_branch_accounts():
-			if account in accounts:
-				accounts.remove(account)
-
-	return accounts
-
-
-def get_internal_branch_accounts() -> list:
-	"""The BNS internal branch debtor/creditor accounts, if the settings Single carries them.
-
-	Read defensively: a site that has not migrated the doctype yet must degrade to "no internal
-	accounts", never raise inside a report.
-	"""
-	try:
-		settings = frappe.get_cached_doc("BNS Branch Accounting Settings")
-	except Exception:
-		return []
-
-	return [
-		account
-		for account in (
-			settings.get("internal_branch_debtor_account"),
-			settings.get("internal_branch_creditor_account"),
-		)
-		if account
-	]
 
 
 # ─── balances ────────────────────────────────────────────────────────────────
@@ -239,75 +215,76 @@ def get_party_ageing(filters):
 		if filters.get("party_type") and filters.get("party_type") != party_type:
 			continue
 
-		# The AR/AP engine takes ONE party_account, and defaults to every account of the type when
-		# given none. Left at its default it would age the internal branch account the balances
-		# deliberately exclude, and the buckets would stop tying to the closing figures beside
-		# them — so run it once per pure account and merge.
+		# One run per side, in company currency. The engine leaves the BNS internal branch pair out
+		# itself, as the balances do, and `pure_party_accounts` narrows it to the accounts picked in
+		# the Account filter. ERPNext's own `party_account` filter is not used: it switches every
+		# amount to the account's currency, so a USD debtor's buckets would stop tying to its INR
+		# closing beside them.
 		accounts = _side_accounts(filters, account_type)
+		if accounts == []:
+			continue
 
-		for account in accounts or [None]:
-			side_filters = frappe._dict(
-				{
-					"company": filters.company,
-					"report_date": filters.to_date,
-					"ageing_based_on": filters.get("ageing_based_on") or "Due Date",
-					"range": ", ".join(ranges),
-					"adjust_running_accounts": filters.get("adjust_running_accounts", 1),
-					"party_type": party_type,
-					"party": [filters.party] if filters.get("party") else [],
-					"party_account": account,
-					"show_gl_balance": 0,
-					"show_future_payments": 0,
-				}
+		side_filters = frappe._dict(
+			{
+				"company": filters.company,
+				"report_date": filters.to_date,
+				"ageing_based_on": filters.get("ageing_based_on") or "Due Date",
+				"range": ", ".join(ranges),
+				"adjust_running_accounts": filters.get("adjust_running_accounts", 1),
+				"party_type": party_type,
+				"party": [filters.party] if filters.get("party") else [],
+				"pure_party_accounts": accounts,
+				"include_internal_accounts": filters.get("include_internal_accounts")
+				or not filters.get("only_pure_accounts", 1),
+				"show_gl_balance": 0,
+				"show_future_payments": 0,
+			}
+		)
+
+		try:
+			_columns, rows = AccountsReceivablePayableSummary(side_filters).run(
+				{"account_type": account_type, "naming_by": naming_by}
 			)
+		except Exception:
+			# Ageing is an add-on to a trial balance: if the AR/AP engine cannot run for a side,
+			# the balances must still report. Log and carry on without those buckets.
+			frappe.log_error(
+				title=f"Pure Party Trial Balance: ageing failed for {account_type}",
+				message=frappe.get_traceback(),
+			)
+			continue
 
-			try:
-				_columns, rows = AccountsReceivablePayableSummary(side_filters).run(
-					{"account_type": account_type, "naming_by": naming_by}
-				)
-			except Exception:
-				# Ageing is an add-on to a trial balance: if the AR/AP engine cannot run for a
-				# side, the balances must still report. Log and carry on without those buckets.
-				frappe.log_error(
-					title=f"Pure Party Trial Balance: ageing failed for {account_type}",
-					message=frappe.get_traceback(),
-				)
+		for row in rows:
+			party = row.get("party")
+			if not party:
 				continue
-
-			for row in rows:
-				party = row.get("party")
-				if not party:
-					continue
-				entry = ageing.setdefault(
-					(party_type, party),
-					dict.fromkeys([*bucket_fields, "total_due", "outstanding"], 0.0),
-				)
-				for field in bucket_fields:
-					entry[field] += flt(row.get(field))
-				entry["total_due"] += flt(row.get("total_due"))
-				entry["outstanding"] += flt(row.get("outstanding"))
+			entry = ageing.setdefault(
+				(party_type, party),
+				dict.fromkeys([*bucket_fields, "total_due", "outstanding"], 0.0),
+			)
+			for field in bucket_fields:
+				entry[field] += flt(row.get(field))
+			entry["total_due"] += flt(row.get("total_due"))
+			entry["outstanding"] += flt(row.get("outstanding"))
 
 	return ageing, ranges
 
 
 def _side_accounts(filters, account_type):
-	"""The pure accounts of one side, or None to let ERPNext age every account of that type."""
-	if not filters.get("only_pure_accounts", 1):
+	"""The accounts picked in the Account filter that belong to one side, or None for all of them.
+
+	None leaves the engine on every pure account of the side; an empty list means the user picked
+	accounts and none is on this side, so the side has nothing to age.
+	"""
+	if not filters.get("only_pure_accounts", 1) or not filters.get("account"):
 		return None
 
-	pure = set(get_pure_accounts(filters))
-	if not pure:
-		return None
-
-	return [
-		account
-		for account in frappe.get_all(
-			"Account",
-			filters={"company": filters.company, "account_type": account_type, "is_group": 0},
-			pluck="name",
-		)
-		if account in pure
-	]
+	return pure_accounts_of(
+		filters.company,
+		account_types=(account_type,),
+		chosen=filters.get("account"),
+		include_internal=filters.get("include_internal_accounts"),
+	)
 
 
 def _net_ageing(members, ageing, ranges, filters, precision) -> dict:
@@ -363,57 +340,24 @@ def build_link_groups(filters, party_keys) -> dict:
 
 	A Party Link is the authority. When `match_unlinked_by_pan` is on, parties sharing a PAN are
 	grouped too — the same pairing the "Unlinked Customer Supplier by PAN" report offers to
-	create, so the trial balance can net them before anyone clicks Create.
+	create, so the trial balance can net them before anyone clicks Create. The Party Link grouping
+	is `pure_party.link_groups`, the one the Pure AR/AP summaries net by.
 	"""
-	groups = {key: key for key in party_keys}
 	if not filters.get("knock_off_linked_parties", 1):
-		return groups
-
-	def _union(a, b):
-		if a not in groups or b not in groups:
-			return
-		root_a, root_b = _root(groups, a), _root(groups, b)
-		if root_a == root_b:
-			return
-		# Customer side leads, so a netted row reads as a receivable position by default.
-		primary, secondary = (root_a, root_b) if root_a[0] == "Customer" else (root_b, root_a)
-		groups[secondary] = primary
-
-	for link in frappe.get_all(
-		"Party Link",
-		fields=["primary_role", "primary_party", "secondary_role", "secondary_party"],
-	):
-		if link.primary_role in PARTY_TYPES and link.secondary_role in PARTY_TYPES:
-			_union((link.primary_role, link.primary_party), (link.secondary_role, link.secondary_party))
-
-	if filters.get("match_unlinked_by_pan"):
-		by_pan = {}
-		for party_type in PARTY_TYPES:
-			for row in frappe.get_all(party_type, fields=["name", "pan"], filters={"pan": ("is", "set")}):
-				if row.pan:
-					by_pan.setdefault(row.pan.strip().upper(), []).append((party_type, row.name))
-		for members in by_pan.values():
-			for other in members[1:]:
-				_union(members[0], other)
-
-	return {key: _root(groups, key) for key in groups}
-
-
-def _root(groups, key):
-	seen = set()
-	while groups.get(key, key) != key and key not in seen:
-		seen.add(key)
-		key = groups[key]
-	return key
+		return {key: key for key in party_keys}
+	return link_groups(party_keys, match_by_pan=filters.get("match_unlinked_by_pan"))
 
 
 # ─── rows ────────────────────────────────────────────────────────────────────
 
 
 def build_rows(filters, balances, erpnext_balances, ageing, ranges, groups, precision, currency) -> list:
-	grouped = {}
+	by_root = {}
 	for key, values in balances.items():
-		grouped.setdefault(groups.get(key, key), {})[key] = values
+		by_root.setdefault(groups.get(key, key), {})[key] = values
+	# A group is shown under its lead party (first Customer, else first Supplier) among the
+	# parties that carry a balance; the union root may be a linked party with no entries at all.
+	grouped = {lead_party(members): members for members in by_root.values()}
 
 	names = get_party_names(set(balances) | set(erpnext_balances))
 	show_members = filters.get("show_members")
