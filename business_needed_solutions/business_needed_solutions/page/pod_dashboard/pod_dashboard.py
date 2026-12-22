@@ -201,7 +201,7 @@ def get_pending_pod_invoices(
 	# status they are asking "show me everything with this status", complete
 	# or not, so the pending condition is dropped for the list.
 	status_view = pod_status in POD_STATUSES
-	list_where = list(where_conds) if status_view else where_conds + [POD_PENDING_SQL]
+	list_where = list(where_conds) if status_view else [*where_conds, POD_PENDING_SQL]
 
 	# Counts first: when nothing matches, the (wide-row) list query is skipped entirely
 	counts = None
