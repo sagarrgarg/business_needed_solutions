@@ -60,6 +60,23 @@ frappe.ui.form.on('Sales Invoice', {
         }
     },
 
+    // POD: preview what the server will set when the delivered qty is saved
+    bns_pod_delivered_qty: function(frm) {
+        const total = flt(frm.doc.total_qty);
+        const qty = flt(frm.doc.bns_pod_delivered_qty);
+        if (qty > total) {
+            frappe.show_alert({
+                message: __('Delivered Qty cannot be more than the Invoice Qty ({0}).', [total]),
+                indicator: 'red'
+            });
+            return;
+        }
+        frm.set_value('bns_pod_difference_qty', flt(total - qty));
+        if (qty > 0) {
+            frm.set_value('bns_pod_status', qty >= total ? 'Delivered' : 'Partially Delivered');
+        }
+    },
+
     refresh: function(frm) {
         // BNS asset-transfer picker: scope the item-row Asset field to units that
         // are actually eligible to dispatch (right item + company, transferable
@@ -72,9 +89,29 @@ frappe.ui.form.on('Sales Invoice', {
             };
         });
 
+        // Keep the read-only POD quantities in step with the invoice (display only, not marked dirty)
+        if (frm.doc.docstatus === 1) {
+            const pod_total = flt(frm.doc.total_qty);
+            const pod_diff = flt(pod_total - flt(frm.doc.bns_pod_delivered_qty));
+            if (flt(frm.doc.bns_pod_invoice_qty) !== pod_total) {
+                frm.doc.bns_pod_invoice_qty = pod_total;
+                frm.refresh_field('bns_pod_invoice_qty');
+            }
+            if (flt(frm.doc.bns_pod_difference_qty) !== pod_diff) {
+                frm.doc.bns_pod_difference_qty = pod_diff;
+                frm.refresh_field('bns_pod_difference_qty');
+            }
+        }
+
         // Show missing POD warning banner if document is submitted and has incomplete POD fields
-        if (frm.doc.docstatus === 1 && frm.doc.gst_category !== 'Unregistered' && frm.doc.is_bns_internal_customer !== 1) {
-            if (!frm.doc.bns_pod_status || !frm.doc.bns_pod_date || !frm.doc.bns_pod_attachment) {
+        // (same rule as the POD Dashboard: a status and date, plus attachment and delivered qty
+        // unless the invoice is Not Delivered; returns carry no POD)
+        if (frm.doc.docstatus === 1 && !frm.doc.is_return && frm.doc.gst_category !== 'Unregistered' && frm.doc.is_bns_internal_customer !== 1) {
+            const pod_status = frm.doc.bns_pod_status;
+            const pod_incomplete = !pod_status || !frm.doc.bns_pod_date ||
+                (pod_status !== 'Not Delivered' &&
+                    (!frm.doc.bns_pod_attachment || flt(frm.doc.bns_pod_delivered_qty) <= 0));
+            if (pod_incomplete) {
                 frm.dashboard.set_headline(
                     __("<strong>Alert:</strong> Proof of Delivery (POD) details are incomplete. Please complete them in the <strong>POD Details</strong> section in the Details tab."),
                     "orange"

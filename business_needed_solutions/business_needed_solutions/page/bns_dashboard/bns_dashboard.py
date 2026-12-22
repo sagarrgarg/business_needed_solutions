@@ -11,6 +11,11 @@ import frappe
 from frappe import _
 from frappe.utils import flt, cstr, cint
 
+from business_needed_solutions.business_needed_solutions.overrides.pod_details import (
+	INTERNAL_CUSTOMER_EXCLUSION_SQL,
+	get_pod_kpis,
+)
+
 
 # -------------------------------------------------------------------
 # Permission gates for the BNS Dashboard whitelisted endpoints.
@@ -1015,70 +1020,23 @@ def get_dashboard_summary(company=None):
 	# Get lightweight transfer mismatch info from last prepared report
 	transfer_mismatch_info = get_transfer_mismatch_summary(company)
 
-	# Fetch internal customers to exclude from POD count
-	internal_customers = [
-		c.name for c in frappe.get_all(
-			"Customer",
-			or_filters=[
-				["Customer", "is_internal_customer", "=", 1],
-				["Customer", "is_bns_internal_customer", "=", 1]
-			],
-			fields=["name"]
-		)
-	]
-
-	# Build POD filters
+	# POD cards: same rule and the same single-pass query as the POD Dashboard
 	pod_where = [
 		"si.docstatus = 1",
-		"si.gst_category != 'Unregistered'"
+		"si.is_return = 0",
+		"si.gst_category != 'Unregistered'",
+		INTERNAL_CUSTOMER_EXCLUSION_SQL,
 	]
 	pod_params = {}
 	if company:
 		pod_where.append("si.company = %(company)s")
 		pod_params["company"] = company
-	if internal_customers:
-		pod_where.append("si.customer NOT IN %(internal_customers)s")
-		pod_params["internal_customers"] = tuple(internal_customers)
 
-	kpi_where = list(pod_where)
-
-	# 1. Total Pending (1+ Missing)
-	pod_where_pending = list(pod_where)
-	pod_where_pending.append("(si.bns_pod_status IS NULL OR si.bns_pod_status = '' OR si.bns_pod_date IS NULL OR si.bns_pod_attachment IS NULL OR si.bns_pod_attachment = '')")
-	
-	pod_total_pending_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) FROM `tabSales Invoice` si WHERE {" AND ".join(pod_where_pending)}
-	""", pod_params)
-	pod_total_pending = pod_total_pending_res[0][0] if pod_total_pending_res else 0
-
-	# 2. Total Done POD: all three fields filled AND status = Delivered
-	pod_total_done_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) FROM `tabSales Invoice` si 
-		WHERE {" AND ".join(kpi_where)}
-		  AND si.bns_pod_status = 'Delivered'
-		  AND si.bns_pod_date IS NOT NULL
-		  AND si.bns_pod_attachment IS NOT NULL 
-		  AND si.bns_pod_attachment != ''
-	""", pod_params)
-	pod_total_done = pod_total_done_res[0][0] if pod_total_done_res else 0
-
-	# 3. Total Pending POD (3 Missing): all 3 fields missing/blank
-	pod_total_pending_all_missing_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) FROM `tabSales Invoice` si 
-		WHERE {" AND ".join(kpi_where)}
-		  AND (si.bns_pod_status IS NULL OR si.bns_pod_status = '')
-		  AND si.bns_pod_date IS NULL
-		  AND (si.bns_pod_attachment IS NULL OR si.bns_pod_attachment = '')
-	""", pod_params)
-	pod_total_pending_all_missing = pod_total_pending_all_missing_res[0][0] if pod_total_pending_all_missing_res else 0
-
-	# 4. Total Partial POD: bns_pod_status = Partially Delivered
-	pod_total_partial_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) FROM `tabSales Invoice` si 
-		WHERE {" AND ".join(kpi_where)}
-		  AND si.bns_pod_status = 'Partially Delivered'
-	""", pod_params)
-	pod_total_partial = pod_total_partial_res[0][0] if pod_total_partial_res else 0
+	pod_kpis = get_pod_kpis(pod_where, pod_params)
+	pod_total_pending = pod_kpis["pending"]
+	pod_total_done = pod_kpis["done"]
+	pod_total_pending_all_missing = pod_kpis["all_missing"]
+	pod_total_partial = pod_kpis["partial"]
 	
 	return {
 		"items_missing_expense_account": items_missing_count,

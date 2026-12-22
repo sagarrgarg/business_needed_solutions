@@ -93,6 +93,10 @@ class PODDashboard {
 		return this.get_filter_value("pod_status");
 	}
 
+	get_sales_order_owner() {
+		return this.get_filter_value("sales_order_owner");
+	}
+
 	// ── Layout ───────────────────────────────────────────────────────
 
 	render_layout() {
@@ -135,7 +139,7 @@ class PODDashboard {
 					<div class="pod-section-header">
 						<i class="fa fa-truck text-primary"></i>
 						<span>${__("Sales Invoices — Pending POD")}</span>
-						<span class="pod-hint">${__("Fill POD details inline. Row disappears once all 3 fields are saved.")}</span>
+						<span class="pod-hint">${__("Fill POD details inline. Completed invoices leave this list; filter by POD Status to see them again.")}</span>
 					</div>
 					<div id="pod-table-container">
 						<div class="pod-loading">
@@ -174,7 +178,13 @@ class PODDashboard {
 				fieldname: "pod_status",
 				label: __("POD Status"),
 				fieldtype: "Select",
-				options: "\nDelivered\nPartially Delivered\nNot Delivered"
+				options: "\nMissing\nDelivered\nPartially Delivered\nNot Delivered"
+			},
+			{
+				fieldname: "sales_order_owner",
+				label: __("Sales Order Created By"),
+				fieldtype: "Link",
+				options: "User"
 			},
 			{
 				fieldname: "fiscal_year",
@@ -305,6 +315,13 @@ class PODDashboard {
 			`);
 		}
 
+		// Paging only needs the next rows. The counts do not change with the page, so the
+		// server skips its (full-table) counting query and the cards/total stay as they are.
+		const skip_counts = this.skip_counts_once && this.start > 0 ? 1 : 0;
+		this.skip_counts_once = false;
+		// A slower, older response must never overwrite a newer one
+		const request_id = (this.request_id = (this.request_id || 0) + 1);
+
 		// Read quick column search inputs
 		const search_args = {};
 		container.find(".pod-search-input").each(function () {
@@ -324,27 +341,32 @@ class PODDashboard {
 				to_date: this.get_to_date(),
 				customer: this.get_customer(),
 				pod_status: this.get_pod_status(),
+				sales_order_owner: this.get_sales_order_owner(),
 				start: this.start,
 				page_length: this.page_length,
+				skip_counts: skip_counts,
 				...search_args
 			},
 			callback: function (r) {
+				if (request_id !== self.request_id) return; // superseded by a newer request
 				if (r && r.message) {
 					self.data = r.message.invoices || [];
-					self.total = r.message.total || 0;
-
-					self.render_summary(
-						r.message.total,
-						r.message.total_done,
-						r.message.total_pending_all_missing,
-						r.message.total_partial
-					);
+					if (!skip_counts) {
+						self.total = r.message.total || 0;
+						self.render_summary(
+							r.message.total_pending,
+							r.message.total_done,
+							r.message.total_pending_all_missing,
+							r.message.total_partial
+						);
+					}
 					self.render_table(self.data, container);
 				} else {
 					container.html(`<div class="pod-empty">${__("No data returned.")}</div>`);
 				}
 			},
 			error: function () {
+				if (request_id !== self.request_id) return;
 				container.html(`<div class="pod-empty text-danger">${__("Error loading data. Check permissions.")}</div>`);
 			},
 		});
@@ -379,14 +401,74 @@ class PODDashboard {
 
 	// ── Table ────────────────────────────────────────────────────────
 
-	render_table(invoices, container) {
-		const self = this;
+	// Same rule as apply_pod_rules() in overrides/pod_details.py; the server is the
+	// authority, this only previews the status while the user types.
+	derive_status(invoice_qty, delivered_qty, current_status) {
+		if (delivered_qty === "" || delivered_qty === null || delivered_qty === undefined || isNaN(delivered_qty)) {
+			return current_status || "";
+		}
+		const qty = flt(delivered_qty);
+		if (qty === 0) return "Not Delivered";
+		return qty >= flt(invoice_qty) ? "Delivered" : "Partially Delivered";
+	}
 
+	status_badge_class(status) {
+		return (
+			{
+				"Delivered": "pod-badge-ok",
+				"Partially Delivered": "pod-badge-warn",
+				"Not Delivered": "pod-badge-bad",
+			}[status] || "pod-badge-none"
+		);
+	}
+
+	// Delivered Qty / Diff / Status / Date / Attachment are shown only when the list is
+	// filtered to a real POD status; the pending worklist needs just the invoice and the button.
+	is_status_view() {
+		return ["Delivered", "Partially Delivered", "Not Delivered"].includes(this.get_pod_status());
+	}
+
+	table_head(show_pod) {
+		const search = (col) =>
+			`<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="${col}" placeholder="${__("Search…")}"></th>`;
+		return `
+			<thead>
+				<tr>
+					<th style="width:210px">${__("Sales Invoice")}</th>
+					<th>${__("Customer")}</th>
+					<th style="width:110px">${__("Date")}</th>
+					<th style="width:100px" class="text-right">${__("Invoice Qty")}</th>
+					${
+						show_pod
+							? `<th style="width:100px" class="text-right">${__("Delivered Qty")}</th>
+					<th style="width:80px" class="text-right">${__("Diff")}</th>
+					<th style="width:150px">${__("POD Status")}</th>
+					<th style="width:120px">${__("POD Date")}</th>
+					<th style="width:140px">${__("POD Attachment")}</th>`
+							: ""
+					}
+					<th style="width:120px">${__("Action")}</th>
+				</tr>
+				<tr class="pod-search-row">
+					${search("name")}${search("customer")}${search("posting_date")}
+					<th></th>
+					${
+						show_pod
+							? `<th></th><th></th><th></th>${search("pod_status")}${search("pod_date")}${search("pod_attachment")}`
+							: ""
+					}
+					<th></th>
+				</tr>
+			</thead>`;
+	}
+
+	render_table(invoices, container) {
+		const show_pod = this.is_status_view();
+		this.can_read_si = frappe.model.can_read("Sales Invoice");
 		// Save current search input values and focus state
 		const search_vals = {};
 		container.find(".pod-search-input").each(function () {
-			const col = $(this).data("col");
-			search_vals[col] = $(this).val();
+			search_vals[$(this).data("col")] = $(this).val();
 		});
 
 		const active_input = document.activeElement;
@@ -399,217 +481,55 @@ class PODDashboard {
 			selection_end = active_input.selectionEnd;
 		}
 
+		let html;
 		if (!invoices || invoices.length === 0) {
-			let emptyHtml = `
-				<div class="pod-empty">
-					<i class="fa fa-check-circle text-success" style="font-size:2rem;"></i>
-					<p>${__("No pending Sales Invoices match your filters. Great job!")}</p>
-				</div>
-			`;
-			
-			// Keep headers if search values were typed
-			const hasSearchActive = Object.values(search_vals).some(val => !!val);
+			const hasSearchActive = Object.values(search_vals).some((val) => !!val);
 			if (hasSearchActive) {
-				emptyHtml = `
+				// Keep the headers so the search boxes stay usable
+				html = `
 					<div class="pod-table-wrapper">
 						<table class="table pod-table">
-							<thead>
-								<tr>
-									<th style="width:220px">${__("Sales Invoice")}</th>
-									<th>${__("Customer")}</th>
-									<th style="width:110px">${__("Date")}</th>
-									<th style="width:160px">${__("POD Status")}</th>
-									<th style="width:140px">${__("POD Date")}</th>
-									<th style="width:200px">${__("POD Attachment")}</th>
-									<th style="width:85px">${__("Action")}</th>
-								</tr>
-								<tr class="pod-search-row">
-									<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="name" placeholder="${__("Search…")}"></th>
-									<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="customer" placeholder="${__("Search…")}"></th>
-									<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="posting_date" placeholder="${__("Search…")}"></th>
-									<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="pod_status" placeholder="${__("Search…")}"></th>
-									<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="pod_date" placeholder="${__("Search…")}"></th>
-									<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="pod_attachment" placeholder="${__("Search…")}"></th>
-									<th></th>
-								</tr>
-							</thead>
+							${this.table_head(show_pod)}
 							<tbody>
 								<tr>
-									<td colspan="7" class="text-center text-muted">${__("No matching records found")}</td>
+									<td colspan="${show_pod ? 10 : 5}" class="text-center text-muted">${__("No matching records found")}</td>
 								</tr>
 							</tbody>
 						</table>
-					</div>
-				`;
+					</div>`;
+			} else {
+				html = `
+					<div class="pod-empty">
+						<i class="fa fa-check-circle text-success" style="font-size:2rem;"></i>
+						<p>${__("No pending Sales Invoices match your filters. Great job!")}</p>
+					</div>`;
 			}
-			
-			container.html(emptyHtml);
+		} else {
+			html = `
+				<div class="pod-table-wrapper">
+					<table class="table pod-table">
+						${this.table_head(show_pod)}
+						<tbody id="pod-table-body">
+							${invoices.map((inv) => this.render_row(inv, show_pod)).join("")}
+						</tbody>
+					</table>
+				</div>`;
 
-			// Restore search values & focus
-			Object.entries(search_vals).forEach(([col, val]) => {
-				if (val) container.find(`.pod-search-input[data-col="${col}"]`).val(val);
-			});
-			if (active_col) {
-				const input = container.find(`.pod-search-input[data-col="${active_col}"]`);
-				if (input.length) {
-					input.focus();
-					try { input[0].setSelectionRange(selection_start, selection_end); } catch(e) {}
-				}
-			}
-
-			this.bind_events(container);
-			return;
-		}
-
-		let html = `
-			<div class="pod-table-wrapper">
-				<table class="table pod-table">
-					<thead>
-						<tr>
-							<th style="width:220px">${__("Sales Invoice")}</th>
-							<th>${__("Customer")}</th>
-							<th style="width:110px">${__("Date")}</th>
-							<th style="width:160px">${__("POD Status")}</th>
-							<th style="width:140px">${__("POD Date")}</th>
-							<th style="width:200px">${__("POD Attachment")}</th>
-							<th style="width:85px">${__("Action")}</th>
-						</tr>
-						<tr class="pod-search-row">
-							<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="name" placeholder="${__("Search…")}"></th>
-							<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="customer" placeholder="${__("Search…")}"></th>
-							<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="posting_date" placeholder="${__("Search…")}"></th>
-							<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="pod_status" placeholder="${__("Search…")}"></th>
-							<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="pod_date" placeholder="${__("Search…")}"></th>
-							<th><input type="text" class="form-control form-control-sm pod-search-input" data-col="pod_attachment" placeholder="${__("Search…")}"></th>
-							<th></th>
-						</tr>
-					</thead>
-					<tbody id="pod-table-body">
-		`;
-
-		invoices.forEach((inv) => {
-			const hasStatus = !!inv.bns_pod_status;
-			const hasDate = !!inv.bns_pod_date;
-			const hasAttachment = !!inv.bns_pod_attachment;
-
-			const rowClass = "pod-row-pending";
-
-			const escName = frappe.utils.escape_html(inv.name);
-			const escCustomerName = frappe.utils.escape_html(inv.customer_name || inv.customer || "");
-			const escDate = frappe.utils.escape_html(inv.posting_date || "");
-			const currentAttach = frappe.utils.escape_html(inv.bns_pod_attachment || "");
-			const currentStatus = frappe.utils.escape_html(inv.bns_pod_status || "");
-			const currentDate = frappe.utils.escape_html(inv.bns_pod_date || "");
-
-			// PO Details below Sales Invoice
-			let poDetailsHtml = "";
-			if (inv.po_no || inv.po_date) {
-				const escPoNo = inv.po_no ? frappe.utils.escape_html(inv.po_no) : "";
-				const escPoDate = inv.po_date ? frappe.datetime.str_to_user(inv.po_date) : "";
-				poDetailsHtml = `
-					<div class="pod-invoice-sub-row">
-						<span class="sub-label">PO:</span>
-						<span class="sub-val">${escPoNo} ${escPoDate ? `(${escPoDate})` : ""}</span>
-					</div>
-				`;
-			}
-
-			// SO Details below Sales Invoice
-			let soDetailsHtml = "";
-			if (inv.sales_orders) {
-				const escSalesOrders = frappe.utils.escape_html(inv.sales_orders);
-				soDetailsHtml = `
-					<div class="pod-invoice-sub-row">
-						<span class="sub-label">SO:</span>
-						<span class="sub-val" title="${escSalesOrders}">${escSalesOrders}</span>
-					</div>
-				`;
-			}
-
-			const can_read_si = frappe.model.can_read("Sales Invoice");
-			const siLinkHtml = can_read_si 
-				? `<a href="/app/sales-invoice/${escName}" target="_blank" class="pod-si-link">${escName}</a>`
-				: `<span class="pod-si-text" style="font-weight:bold;">${escName}</span>`;
-
+			const startIdx = this.start + 1;
+			const endIdx = Math.min(this.start + this.page_length, this.total);
 			html += `
-				<tr class="${rowClass}" data-name="${escName}">
-					<td>
-						${siLinkHtml}
-						<div class="pod-invoice-sub-info">
-							${soDetailsHtml}
-							${poDetailsHtml}
-						</div>
-					</td>
-					<td>
-						<div class="pod-customer-cell">
-							<span class="customer-name" title="${frappe.utils.escape_html(inv.customer || '')}">${escCustomerName}</span>
-							${(inv.city || inv.state) ? `
-								<div class="pod-customer-address">
-									${[inv.city, inv.state].filter(Boolean).map(frappe.utils.escape_html).join(", ")}
-								</div>
-							` : ""}
-						</div>
-					</td>
-					<td><span class="text-muted">${escDate}</span></td>
-					<td>
-						<div class="pod-field-wrap">
-							<select class="form-control form-control-sm pod-status-select ${hasStatus ? 'pod-input-filled' : 'pod-input-missing'}"
-								data-name="${escName}">
-								<option value="">${__("Select...")}</option>
-								<option value="Delivered" ${currentStatus === "Delivered" ? "selected" : ""}>${__("Delivered")}</option>
-								<option value="Partially Delivered" ${currentStatus === "Partially Delivered" ? "selected" : ""}>${__("Partially Delivered")}</option>
-								<option value="Not Delivered" ${currentStatus === "Not Delivered" ? "selected" : ""}>${__("Not Delivered")}</option>
-							</select>
-						</div>
-					</td>
-					<td>
-						<div class="pod-field-wrap">
-							<input type="date" class="form-control form-control-sm pod-date-input ${hasDate ? 'pod-input-filled' : 'pod-input-missing'}"
-								data-name="${escName}"
-								value="${currentDate}">
-						</div>
-					</td>
-					<td>
-						<div class="pod-field-wrap">
-							<div class="pod-attach-wrap" data-name="${escName}">
-								<input type="text" class="form-control form-control-sm pod-attach-input ${hasAttachment ? 'pod-input-filled' : 'pod-input-missing'}"
-									data-name="${escName}"
-									value="${currentAttach}"
-									placeholder="${__("Attachment URL")}">
-								<button class="btn btn-default btn-xs pod-attach-btn" data-name="${escName}"
-									title="${__("Upload File")}">
-									<i class="fa fa-upload"></i>
-								</button>
-							</div>
-						</div>
-					</td>
-					<td>
-						<button class="btn btn-primary btn-xs btn-pod-save" data-name="${escName}">
-							${__("Save")}
-						</button>
-					</td>
-				</tr>
-			`;
-		});
-
-		html += `</tbody></table></div>`;
-
-		// Add Pagination HTML Row
-		const startIdx = this.start + 1;
-		const endIdx = Math.min(this.start + this.page_length, this.total);
-		html += `
-			<div class="pod-pagination-row">
-				<button class="btn btn-default btn-xs btn-pod-prev" ${this.start === 0 ? "disabled" : ""}>
-					<i class="fa fa-chevron-left"></i> ${__("Previous")}
-				</button>
-				<span class="pod-pagination-text">
-					${__("Showing {0} to {1} of {2} records", [startIdx, endIdx, this.total])}
-				</span>
-				<button class="btn btn-default btn-xs btn-pod-next" ${this.start + this.page_length >= this.total ? "disabled" : ""}>
-					${__("Next")} <i class="fa fa-chevron-right"></i>
-				</button>
-			</div>
-		`;
+				<div class="pod-pagination-row">
+					<button class="btn btn-default btn-xs btn-pod-prev" ${this.start === 0 ? "disabled" : ""}>
+						<i class="fa fa-chevron-left"></i> ${__("Previous")}
+					</button>
+					<span class="pod-pagination-text">
+						${__("Showing {0} to {1} of {2} records", [startIdx, endIdx, this.total])}
+					</span>
+					<button class="btn btn-default btn-xs btn-pod-next" ${this.start + this.page_length >= this.total ? "disabled" : ""}>
+						${__("Next")} <i class="fa fa-chevron-right"></i>
+					</button>
+				</div>`;
+		}
 
 		container.html(html);
 
@@ -621,11 +541,107 @@ class PODDashboard {
 			const input = container.find(`.pod-search-input[data-col="${active_col}"]`);
 			if (input.length) {
 				input.focus();
-				try { input[0].setSelectionRange(selection_start, selection_end); } catch(e) {}
+				try {
+					input[0].setSelectionRange(selection_start, selection_end);
+				} catch (e) {}
 			}
 		}
 
 		this.bind_events(container);
+	}
+
+	// A Delivered Qty of 0 is both "not entered yet" and "Not Delivered", so a
+	// stored qty only counts as entered once a status or a real quantity says so.
+	qty_entered(inv) {
+		return inv.bns_pod_status === "Not Delivered" || flt(inv.bns_pod_delivered_qty) > 0;
+	}
+
+	render_row(inv, show_pod) {
+		const esc = frappe.utils.escape_html;
+		const escName = esc(inv.name);
+		const status = inv.bns_pod_status || "";
+		const total = flt(inv.total_qty);
+		const entered = this.qty_entered(inv);
+		const qty = flt(inv.bns_pod_delivered_qty);
+		const diff = flt(total - qty);
+
+		let poDetailsHtml = "";
+		if (inv.po_no || inv.po_date) {
+			const escPoNo = inv.po_no ? esc(inv.po_no) : "";
+			const escPoDate = inv.po_date ? frappe.datetime.str_to_user(inv.po_date) : "";
+			poDetailsHtml = `
+				<div class="pod-invoice-sub-row">
+					<span class="sub-label">PO:</span>
+					<span class="sub-val">${escPoNo} ${escPoDate ? `(${escPoDate})` : ""}</span>
+				</div>`;
+		}
+
+		let soDetailsHtml = "";
+		if (inv.sales_orders) {
+			const escSalesOrders = esc(inv.sales_orders);
+			soDetailsHtml = `
+				<div class="pod-invoice-sub-row">
+					<span class="sub-label">SO:</span>
+					<span class="sub-val" title="${escSalesOrders}">${escSalesOrders}</span>
+				</div>`;
+		}
+
+		const siLinkHtml = this.can_read_si
+			? `<a href="/app/sales-invoice/${escName}" target="_blank" class="pod-si-link">${escName}</a>`
+			: `<span class="pod-si-text" style="font-weight:bold;">${escName}</span>`;
+
+		const attachmentHtml = inv.bns_pod_attachment
+			? `<a href="${esc(inv.bns_pod_attachment)}" target="_blank" rel="noopener" class="pod-attach-link"
+					title="${esc(inv.bns_pod_attachment)}"><i class="fa fa-paperclip"></i> ${__("View")}</a>`
+			: `<span class="text-muted">—</span>`;
+
+		const dateHtml = inv.bns_pod_date
+			? esc(frappe.datetime.str_to_user(inv.bns_pod_date))
+			: `<span class="text-muted">—</span>`;
+
+		const filled = !!(status && inv.bns_pod_date);
+		return `
+			<tr class="pod-row-pending" data-name="${escName}">
+				<td>
+					${siLinkHtml}
+					<div class="pod-invoice-sub-info">${soDetailsHtml}${poDetailsHtml}</div>
+				</td>
+				<td>
+					<div class="pod-customer-cell">
+						<span class="customer-name" title="${esc(inv.customer || "")}">${esc(inv.customer_name || inv.customer || "")}</span>
+						${
+							inv.city || inv.state
+								? `<div class="pod-customer-address">${[inv.city, inv.state]
+										.filter(Boolean)
+										.map(esc)
+										.join(", ")}</div>`
+								: ""
+						}
+					</div>
+				</td>
+				<td><span class="text-muted">${esc(inv.posting_date || "")}</span></td>
+				<td class="text-right"><span class="pod-invoice-qty">${format_number(total, null, 3)}</span></td>
+				${
+					show_pod
+						? `				<td class="text-right">${entered ? format_number(qty, null, 3) : `<span class="text-muted">—</span>`}</td>
+				<td class="text-right">
+					${
+						entered
+							? `<span class="pod-diff ${diff !== 0 ? "pod-diff-bad" : ""}">${format_number(diff, null, 3)}</span>`
+							: `<span class="text-muted">—</span>`
+					}
+				</td>
+				<td><span class="pod-status-badge ${this.status_badge_class(status)}">${status ? __(status) : "—"}</span></td>
+				<td>${dateHtml}</td>
+				<td>${attachmentHtml}</td>`
+						: ""
+				}
+				<td>
+					<button class="btn btn-primary btn-xs btn-pod-edit" data-name="${escName}">
+						<i class="fa fa-pencil"></i> ${filled ? __("Edit POD") : __("Update POD")}
+					</button>
+				</td>
+			</tr>`;
 	}
 
 	// ── Event Binding with delegation ────────────────────────────────
@@ -637,171 +653,189 @@ class PODDashboard {
 		let search_timeout = null;
 		container.off("input", ".pod-search-input").on("input", ".pod-search-input", function () {
 			clearTimeout(search_timeout);
-			search_timeout = setTimeout(function() {
+			search_timeout = setTimeout(function () {
 				self.start = 0; // Reset pagination on filter change
 				self.refresh();
 			}, 450); // 450ms debounce
 		});
 
 		// Pagination Buttons
-		container.find(".btn-pod-prev").off("click").on("click", function() {
+		container.find(".btn-pod-prev").off("click").on("click", function () {
 			self.start = Math.max(0, self.start - self.page_length);
+			self.skip_counts_once = true;
 			self.refresh();
 		});
-		container.find(".btn-pod-next").off("click").on("click", function() {
+		container.find(".btn-pod-next").off("click").on("click", function () {
 			self.start = self.start + self.page_length;
+			self.skip_counts_once = true;
 			self.refresh();
 		});
 
-		// File Upload Button
-		container.off("click", ".pod-attach-btn").on("click", ".pod-attach-btn", function () {
-			const siName = $(this).data("name");
-			const row = container.find(`tr[data-name="${siName}"]`);
-			const input = row.find(".pod-attach-input");
-
-			const can_write_si = frappe.model.can_write("Sales Invoice");
-			const uploaderArgs = {
-				frm: null,
-				on_success: function (file_doc) {
-					const url = file_doc.file_url;
-					input.val(url);
-					self.toggle_input_style(input, true);
-					frappe.show_alert({
-						message: __("File uploaded: {0}", [file_doc.file_name]),
-						indicator: "blue",
-					});
-				},
-			};
-			if (can_write_si) {
-				uploaderArgs.doctype = "Sales Invoice";
-				uploaderArgs.docname = siName;
-			}
-			new frappe.ui.FileUploader(uploaderArgs);
-		});
-
-		// Save Button
-		container.off("click", ".btn-pod-save").on("click", ".btn-pod-save", function () {
-			const siName = $(this).data("name");
-			self.save_pod_row(siName, container, $(this));
-		});
-
-		// Update style on status select changes
-		container.off("change", ".pod-status-select").on("change", ".pod-status-select", function () {
-			self.toggle_input_style($(this), !!$(this).val());
-		});
-
-		// Update style on date input changes
-		container.off("change", ".pod-date-input").on("change", ".pod-date-input", function () {
-			self.toggle_input_style($(this), !!$(this).val());
-		});
-
-		// Update style on attachment input changes
-		container.off("input change", ".pod-attach-input").on("input change", ".pod-attach-input", function () {
-			self.toggle_input_style($(this), !!$(this).val().trim());
+		// Update POD → dialog
+		container.off("click", ".btn-pod-edit").on("click", ".btn-pod-edit", function () {
+			self.open_pod_dialog($(this).data("name"));
 		});
 	}
 
-	// ── Save Row ─────────────────────────────────────────────────────
+	// ── POD dialog ───────────────────────────────────────────────────
 
-	save_pod_row(siName, container, btn) {
+	open_pod_dialog(siName) {
 		const self = this;
-		const row = container.find(`tr[data-name="${siName}"]`);
+		const inv = (this.data || []).find((d) => d.name === siName);
+		if (!inv) return;
 
-		const pod_status = row.find(".pod-status-select").val();
-		const pod_date = row.find(".pod-date-input").val();
-		const pod_attachment = row.find(".pod-attach-input").val().trim();
+		const total = flt(inv.total_qty);
+		const stored_status = inv.bns_pod_status || "";
+		const entered = this.qty_entered(inv);
 
-		// Client-side validation — all 3 must be filled to save
-		if (!pod_status && !pod_date && !pod_attachment) {
+		// Difference and status follow the quantity as it is typed
+		let dialog = null;
+		const update_calc = () => {
+			if (!dialog) return; // Frappe may fire change while the dialog is still being built
+			const raw = dialog.get_value("delivered_qty");
+			const blank = raw === null || raw === undefined || raw === "";
+			const qty = blank ? 0 : flt(raw);
+			const over = !blank && qty > total;
+
+			dialog.set_value("difference_qty", blank || over ? null : flt(total - qty));
+			dialog.set_value("pod_status", this.derive_status(total, blank ? "" : qty, stored_status));
+			dialog.set_df_property(
+				"delivered_qty",
+				"description",
+				over
+					? __("Cannot be more than the Invoice Qty ({0}).", [format_number(total, null, 3)])
+					: __("Enter 0 if nothing was delivered.")
+			);
+		};
+
+		dialog = new frappe.ui.Dialog({
+			title: __("POD Details — {0}", [siName]),
+			fields: [
+				{
+					fieldname: "invoice_qty",
+					fieldtype: "Float",
+					label: __("Invoice Qty"),
+					read_only: 1,
+					default: total,
+				},
+				{
+					fieldname: "delivered_qty",
+					fieldtype: "Float",
+					label: __("Delivered Qty"),
+					default: entered ? flt(inv.bns_pod_delivered_qty) : null,
+					description: __("Enter 0 if nothing was delivered."),
+					change: () => update_calc(),
+				},
+				{
+					fieldname: "difference_qty",
+					fieldtype: "Float",
+					label: __("Diff"),
+					read_only: 1,
+				},
+				{
+					fieldname: "pod_status",
+					fieldtype: "Data",
+					label: __("POD Status"),
+					read_only: 1,
+					default: stored_status,
+					description: __("Set automatically from the Delivered Qty."),
+				},
+				{
+					fieldname: "pod_date",
+					fieldtype: "Date",
+					label: __("POD Date"),
+					default: inv.bns_pod_date || null,
+				},
+				{
+					fieldname: "pod_attachment",
+					fieldtype: "Attach",
+					label: __("POD Attachment"),
+					default: inv.bns_pod_attachment || null,
+					description: __("Not needed when the invoice is Not Delivered."),
+				},
+				{
+					fieldname: "remarks",
+					fieldtype: "Small Text",
+					label: __("Remarks"),
+					default: inv.bns_pod_remarks || "",
+				},
+			],
+			primary_action_label: __("Save POD Details"),
+			primary_action: (values) => self.save_pod(dialog, inv, values),
+		});
+
+		dialog.show();
+		update_calc();
+	}
+
+	save_pod(dialog, inv, values) {
+		const self = this;
+		const total = flt(inv.total_qty);
+		const raw = values.delivered_qty;
+		const blank = raw === null || raw === undefined || raw === "";
+
+		// Partial saves are allowed; only an entirely empty form is rejected
+		if (blank && !values.pod_date && !values.pod_attachment && !values.remarks) {
 			frappe.show_alert({
 				message: __("Please fill at least one POD field before saving."),
 				indicator: "orange",
 			});
 			return;
 		}
+		if (!blank && flt(raw) < 0) {
+			frappe.show_alert({ message: __("Delivered Qty cannot be negative."), indicator: "red" });
+			return;
+		}
+		if (!blank && flt(raw) > total) {
+			frappe.show_alert({
+				message: __("Delivered Qty cannot be more than the Invoice Qty ({0}).", [format_number(total, null, 3)]),
+				indicator: "red",
+			});
+			return;
+		}
 
-		btn.prop("disabled", true).html(`<span class="spinner-border spinner-border-sm"></span>`);
-
+		dialog.disable_primary_action();
 		frappe.call({
 			method: "business_needed_solutions.business_needed_solutions.page.pod_dashboard.pod_dashboard.save_pod_details",
 			args: {
-				sales_invoice: siName,
-				pod_status: pod_status,
-				pod_date: pod_date,
-				pod_attachment: pod_attachment,
+				sales_invoice: inv.name,
+				delivered_qty: blank ? "" : raw,
+				pod_date: values.pod_date || "",
+				pod_attachment: values.pod_attachment || "",
+				remarks: values.remarks || "",
 			},
 			callback: function (r) {
-				btn.prop("disabled", false).html(__("Save"));
-				if (r && r.message && r.message.success) {
-					if (r.message.all_filled) {
-						// All 3 fields filled — remove row with animation
-						frappe.show_alert({
-							message: __("POD details saved. Invoice removed from pending list."),
-							indicator: "green",
-						});
-						
-						row.css("transition", "all 0.5s").css("opacity", "0").css("background-color", "#d4edda");
-						setTimeout(function () {
-							self.refresh(); // Reload current page list to pull new record into pagination view
-						}, 500);
-					} else {
-						// Partial save — update inputs and classes
-						frappe.show_alert({
-							message: __("POD details saved. Fill remaining fields to complete."),
-							indicator: "blue",
-						});
-						
-						self.refresh_row_inputs(row, pod_status, pod_date, pod_attachment);
-						self.refresh(); // Reload statistics and lists
-					}
-				} else {
-					frappe.show_alert({
-						message: __("Failed to save. Please try again."),
-						indicator: "red",
-					});
+				dialog.enable_primary_action();
+				if (!(r && r.message && r.message.success)) {
+					frappe.show_alert({ message: __("Failed to save. Please try again."), indicator: "red" });
+					return;
 				}
+				dialog.hide();
+
+				// With a real status filter (Delivered / Partially / Not Delivered) the list is
+				// "everything with this status", so a completed row stays visible there.
+				const status_view = ["Delivered", "Partially Delivered", "Not Delivered"].includes(
+					self.get_pod_status()
+				);
+				let message = __("POD details saved. Fill remaining fields to complete.");
+				let indicator = "blue";
+				if (r.message.all_filled) {
+					message = status_view
+						? __("POD details saved.")
+						: __("POD details saved. Invoice removed from pending list.");
+					indicator = "green";
+				}
+				frappe.show_alert({ message: message, indicator: indicator });
+				self.refresh();
 			},
 			error: function () {
-				btn.prop("disabled", false).html(__("Save"));
+				dialog.enable_primary_action();
 				frappe.show_alert({
 					message: __("Error saving POD details. Check your permissions."),
 					indicator: "red",
 				});
 			},
 		});
-	}
-
-	// ── Update inputs in place after partial save ────────────────────
-
-	refresh_row_inputs(row, pod_status, pod_date, pod_attachment) {
-		const statusSelect = row.find(".pod-status-select");
-		const dateInput = row.find(".pod-date-input");
-		const attachInput = row.find(".pod-attach-input");
-
-		statusSelect.val(pod_status || "");
-		dateInput.val(pod_date || "");
-		attachInput.val(pod_attachment || "");
-
-		this.toggle_input_style(statusSelect, !!pod_status);
-		this.toggle_input_style(dateInput, !!pod_date);
-		this.toggle_input_style(attachInput, !!pod_attachment);
-	}
-
-	toggle_input_style(input, is_filled) {
-		if (input.is(":checkbox")) {
-			const wrap = input.closest(".pod-checkbox-wrap");
-			if (is_filled) {
-				wrap.removeClass("pod-input-missing").addClass("pod-input-filled");
-			} else {
-				wrap.removeClass("pod-input-filled").addClass("pod-input-missing");
-			}
-		} else {
-			if (is_filled) {
-				input.removeClass("pod-input-missing").addClass("pod-input-filled");
-			} else {
-				input.removeClass("pod-input-filled").addClass("pod-input-missing");
-			}
-		}
 	}
 
 	// ── CSS Styles ───────────────────────────────────────────────────
@@ -1153,6 +1187,32 @@ class PODDashboard {
 				display: block;
 				margin-bottom: 10px;
 			}
+
+			
+				/* ─── Qty / status columns ──────────────────────────────── */
+				.pod-table-wrapper { overflow-x: auto; }
+				.pod-table .text-right { text-align: right; }
+				.pod-qty-input { text-align: right; min-width: 80px; }
+				.pod-invoice-qty { font-weight: 600; color: #334155; }
+				.pod-diff { font-weight: 600; color: #94a3b8; }
+				.pod-diff.pod-diff-bad { color: #dc2626; }
+				.pod-status-badge {
+					display: inline-block;
+					padding: 2px 10px;
+					border-radius: 999px;
+					font-size: 0.72rem;
+					font-weight: 700;
+					white-space: nowrap;
+				}
+				.pod-badge-ok   { background: #dcfce7; color: #166534; }
+				.pod-badge-warn { background: #fef3c7; color: #92400e; }
+				.pod-badge-bad  { background: #fee2e2; color: #991b1b; }
+				.pod-badge-none { background: #f1f5f9; color: #94a3b8; }
+				.pod-input-invalid  { border-color: #dc2626 !important; background-color: #fef2f2 !important; }
+				.pod-input-optional { border-color: #e2e8f0 !important; }
+
+							.pod-attach-link { font-size: 0.8rem; white-space: nowrap; }
+				.btn-pod-edit { white-space: nowrap; }
 
 			</style>
 		`);

@@ -356,6 +356,11 @@ doc_events = {
             "business_needed_solutions.bns_branch_accounting.utils.bns_guard_asset_in_transit",
             "business_needed_solutions.bns_branch_accounting.utils.prepare_internal_invoice_for_gl_rewrite",
             "business_needed_solutions.bns_counter_repack.sales_invoice.create_repacks",
+            "business_needed_solutions.business_needed_solutions.overrides.pod_details.sync_pod_fields",
+        ],
+        # POD fields are editable after submit: keep qty, difference and status consistent
+        "before_update_after_submit": [
+            "business_needed_solutions.business_needed_solutions.overrides.pod_details.sync_pod_fields",
         ],
         "on_submit": [
             "business_needed_solutions.business_needed_solutions.overrides.submission_restriction.validate_submission_permission",

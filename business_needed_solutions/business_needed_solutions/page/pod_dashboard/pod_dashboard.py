@@ -5,13 +5,31 @@
 POD Dashboard API
 
 Provides data and actions for the POD (Proof of Delivery) Dashboard page.
-Shows all submitted Sales Invoices where POD details are pending, and allows
-inline updates of POD Status, POD Date, and POD Attachment.
+Shows submitted Sales Invoices whose POD is not complete, and allows updating the
+delivered qty, POD date, attachment and remarks (the status is derived from the qty).
+
+Performance notes (Sales Invoice is a very wide table, so cost = rows read):
+  * the four cards and the row total come from ONE query (get_pod_kpis), not five
+  * sales orders for the page are fetched with one grouped query, not one subquery per row
+  * the Sales Order owner filter is resolved to invoice names first, so the main query
+    reads those invoices by primary key instead of scanning the table
+  * paging to another page can skip the counts entirely (skip_counts)
 """
 
 import frappe
 from frappe import _
-from frappe.utils import today, add_months
+from frappe.utils import cint, flt
+
+from business_needed_solutions.business_needed_solutions.overrides.pod_details import (
+	INTERNAL_CUSTOMER_EXCLUSION_SQL,
+	POD_PENDING_SQL,
+	POD_STATUSES,
+	apply_pod_rules,
+	get_pod_kpis,
+	is_pod_complete,
+)
+
+MAX_PAGE_LENGTH = 1000
 
 
 # -------------------------------------------------------------------
@@ -26,7 +44,8 @@ def _require_dashboard_access():
 		frappe.get_doc({"doctype": "Role", "role_name": "POD Dashboard User"}).insert(ignore_permissions=True)
 
 	allowed_roles = ["POD Dashboard User", "Accounts User", "Accounts Manager", "System Manager", "Administrator"]
-	if not any(r in frappe.get_roles() for r in allowed_roles):
+	user_roles = frappe.get_roles()
+	if not any(r in user_roles for r in allowed_roles):
 		frappe.throw(
 			_(
 				"You do not have permission to access the POD Dashboard. "
@@ -38,6 +57,43 @@ def _require_dashboard_access():
 
 def _default_company():
 	return frappe.defaults.get_user_default("Company") or frappe.defaults.get_global_default("company")
+
+
+def _invoices_of_sales_order_owner(owner):
+	"""
+	Names of the Sales Invoices billed against Sales Orders created by `owner`.
+
+	Two cheap indexed lookups (Sales Order by owner, then Sales Invoice Item by
+	sales_order). Folding this into the main query as EXISTS / IN (subquery) makes
+	MariaDB scan every wide Sales Invoice row once per count.
+	"""
+	sales_orders = frappe.db.sql_list("SELECT name FROM `tabSales Order` WHERE owner = %s", (owner,))
+	if not sales_orders:
+		return []
+	return frappe.db.sql_list(
+		"""
+		SELECT DISTINCT parent FROM `tabSales Invoice Item`
+		WHERE sales_order IN %(sales_orders)s AND parenttype = 'Sales Invoice'
+		""",
+		{"sales_orders": tuple(sales_orders)},
+	)
+
+
+def _sales_orders_by_invoice(invoice_names):
+	"""{invoice: 'SO-1, SO-2'} for the invoices on the page, in a single query."""
+	if not invoice_names:
+		return {}
+	rows = frappe.db.sql(
+		"""
+		SELECT parent, GROUP_CONCAT(DISTINCT sales_order ORDER BY sales_order SEPARATOR ', ')
+		FROM `tabSales Invoice Item`
+		WHERE parent IN %(names)s AND parenttype = 'Sales Invoice'
+			AND sales_order IS NOT NULL AND sales_order != ''
+		GROUP BY parent
+		""",
+		{"names": tuple(invoice_names)},
+	)
+	return dict(rows)
 
 
 # -------------------------------------------------------------------
@@ -53,64 +109,47 @@ def get_pending_pod_invoices(
 	to_date=None,
 	customer=None,
 	pod_status=None,
+	sales_order_owner=None,
 	start=0,
 	page_length=500,
+	skip_counts=0,
 	search_name=None,
 	search_customer=None,
 	search_posting_date=None,
-	search_grand_total=None,
 	search_pod_status=None,
 	search_pod_date=None,
 	search_pod_attachment=None,
 ):
 	"""
-	Return submitted Sales Invoices where at least one POD field is empty.
+	Return submitted Sales Invoices whose POD is not complete, with the card counts.
 
-	Fields checked:
-	  - bns_pod_status
-	  - bns_pod_date
-	  - bns_pod_attachment
+	With a real POD status filter (Delivered / Partially Delivered / Not Delivered) the
+	list is every invoice with that status, complete or not. `skip_counts` leaves the
+	counts out (the page keeps the ones it has) for when the user only changes page.
 	"""
 	_require_dashboard_access()
 
 	company = company or _default_company()
-	start = frappe.utils.cint(start)
-	page_length = frappe.utils.cint(page_length) or 500
-	
+	start = max(cint(start), 0)
+	page_length = min(cint(page_length) or 500, MAX_PAGE_LENGTH)
+	skip_counts = cint(skip_counts)
+
 	if fiscal_year and not (from_date and to_date):
-		year_start_date, year_end_date = frappe.db.get_value(
-			"Fiscal Year", fiscal_year, ["year_start_date", "year_end_date"]
-		)
-		if year_start_date and year_end_date:
-			from_date = year_start_date
-			to_date = year_end_date
+		fy = frappe.db.get_value("Fiscal Year", fiscal_year, ["year_start_date", "year_end_date"])
+		if fy and fy[0] and fy[1]:
+			from_date, to_date = fy
 
-	# Fetch internal customers to exclude
-	internal_customers = [
-		c.name for c in frappe.get_all(
-			"Customer",
-			or_filters=[
-				["Customer", "is_internal_customer", "=", 1],
-				["Customer", "is_bns_internal_customer", "=", 1]
-			],
-			fields=["name"]
-		)
-	]
-
-	# Build base SQL filters
 	where_conds = [
 		"si.docstatus = 1",
-		"si.gst_category != 'Unregistered'"
+		"si.is_return = 0",  # credit notes carry no proof of delivery
+		"si.gst_category != 'Unregistered'",
+		INTERNAL_CUSTOMER_EXCLUSION_SQL,
 	]
 	params = {}
 
 	if company:
 		where_conds.append("si.company = %(company)s")
 		params["company"] = company
-	
-	if internal_customers:
-		where_conds.append("si.customer NOT IN %(internal_customers)s")
-		params["internal_customers"] = tuple(internal_customers)
 
 	if from_date:
 		where_conds.append("si.posting_date >= %(from_date)s")
@@ -130,7 +169,15 @@ def get_pending_pod_invoices(
 			where_conds.append("si.bns_pod_status = %(pod_status)s")
 			params["pod_status"] = pod_status
 
-	# Add quick column searches
+	# Only invoices billed against a Sales Order created by this user
+	if sales_order_owner:
+		owner_invoices = _invoices_of_sales_order_owner(sales_order_owner)
+		if not owner_invoices:
+			return _empty_result(skip_counts)
+		where_conds.append("si.name IN %(owner_invoices)s")
+		params["owner_invoices"] = tuple(owner_invoices)
+
+	# Quick column searches
 	if search_name:
 		where_conds.append("si.name LIKE %(search_name)s")
 		params["search_name"] = f"%{search_name}%"
@@ -150,91 +197,79 @@ def get_pending_pod_invoices(
 		where_conds.append("si.bns_pod_attachment LIKE %(search_pod_attachment)s")
 		params["search_pod_attachment"] = f"%{search_pod_attachment}%"
 
-	# Save KPI filters before applying the main dashboard pending condition
-	kpi_where_conds = list(where_conds)
+	# Default view is the pending worklist. When the user filters on a real POD
+	# status they are asking "show me everything with this status", complete
+	# or not, so the pending condition is dropped for the list.
+	status_view = pod_status in POD_STATUSES
+	list_where = list(where_conds) if status_view else where_conds + [POD_PENDING_SQL]
 
-	# Base pending OR filters — at least one of the 3 fields must be missing
-	where_conds.append("(si.bns_pod_status IS NULL OR si.bns_pod_status = '' OR si.bns_pod_date IS NULL OR si.bns_pod_attachment IS NULL OR si.bns_pod_attachment = '')")
+	# Counts first: when nothing matches, the (wide-row) list query is skipped entirely
+	counts = None
+	if not skip_counts:
+		kpis = get_pod_kpis(where_conds, params)
+		counts = {
+			# rows in the list (drives pagination)
+			"total": kpis["listed_all"] if status_view else kpis["pending"],
+			# the cards do not depend on which list is showing
+			"total_pending": kpis["pending"],
+			"total_done": kpis["done"],
+			"total_pending_all_missing": kpis["all_missing"],
+			"total_partial": kpis["partial"],
+		}
+		if not counts["total"]:
+			return {"invoices": [], **counts}
 
-	# Query matching records for current page using raw SQL with JOIN and subquery
-	query = f"""
-		SELECT 
+	# Name is the tie-breaker: posting_date alone is not unique, and without a total
+	# order LIMIT/OFFSET pages can repeat or skip invoices.
+	invoices = frappe.db.sql(
+		f"""
+		SELECT
 			si.name,
 			si.customer,
 			si.customer_name,
 			si.posting_date,
 			si.grand_total,
 			si.currency,
+			si.total_qty,
 			si.bns_pod_status,
+			si.bns_pod_delivered_qty,
 			si.bns_pod_date,
 			si.bns_pod_attachment,
+			si.bns_pod_remarks,
 			si.po_no,
 			si.po_date,
 			addr.city,
-			addr.state,
-			(SELECT GROUP_CONCAT(DISTINCT sii.sales_order SEPARATOR ', ') 
-			 FROM `tabSales Invoice Item` sii 
-			 WHERE sii.parent = si.name AND sii.sales_order IS NOT NULL AND sii.sales_order != '') as sales_orders
+			addr.state
 		FROM `tabSales Invoice` si
 		LEFT JOIN `tabAddress` addr ON si.customer_address = addr.name
-		WHERE {" AND ".join(where_conds)}
-		ORDER BY si.posting_date DESC
+		WHERE {" AND ".join(list_where)}
+		ORDER BY si.posting_date DESC, si.name DESC
 		LIMIT {start}, {page_length}
-	"""
-	invoices = frappe.db.sql(query, params, as_dict=True)
+		""",
+		params,
+		as_dict=True,
+	)
 
-	# Calculate counts dynamically at database level
-	# Total Pending (at least one missing)
-	total_pending_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) as total 
-		FROM `tabSales Invoice` si
-		LEFT JOIN `tabAddress` addr ON si.customer_address = addr.name
-		WHERE {" AND ".join(where_conds)}
-	""", params)
-	total_pending = total_pending_res[0][0] if total_pending_res else 0
+	sales_orders = _sales_orders_by_invoice([inv.name for inv in invoices])
+	for inv in invoices:
+		inv["sales_orders"] = sales_orders.get(inv.name)
 
-	# 1. Total Done POD: all three fields filled AND status = Delivered
-	total_done_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) as total 
-		FROM `tabSales Invoice` si
-		LEFT JOIN `tabAddress` addr ON si.customer_address = addr.name
-		WHERE {" AND ".join(kpi_where_conds)}
-		  AND si.bns_pod_status = 'Delivered'
-		  AND si.bns_pod_date IS NOT NULL
-		  AND si.bns_pod_attachment IS NOT NULL 
-		  AND si.bns_pod_attachment != ''
-	""", params)
-	total_done = total_done_res[0][0] if total_done_res else 0
+	return {"invoices": invoices, **(counts or {})}
 
-	# 2. Total Pending POD: all 3 fields missing/blank
-	total_pending_all_missing_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) as total 
-		FROM `tabSales Invoice` si
-		LEFT JOIN `tabAddress` addr ON si.customer_address = addr.name
-		WHERE {" AND ".join(kpi_where_conds)}
-		  AND (si.bns_pod_status IS NULL OR si.bns_pod_status = '')
-		  AND si.bns_pod_date IS NULL
-		  AND (si.bns_pod_attachment IS NULL OR si.bns_pod_attachment = '')
-	""", params)
-	total_pending_all_missing = total_pending_all_missing_res[0][0] if total_pending_all_missing_res else 0
 
-	# 3. Total Partial POD: bns_pod_status = Partially Delivered
-	total_partial_res = frappe.db.sql(f"""
-		SELECT COUNT(si.name) as total 
-		FROM `tabSales Invoice` si
-		LEFT JOIN `tabAddress` addr ON si.customer_address = addr.name
-		WHERE {" AND ".join(kpi_where_conds)}
-		  AND si.bns_pod_status = 'Partially Delivered'
-	""", params)
-	total_partial = total_partial_res[0][0] if total_partial_res else 0
-
-	return {
-		"invoices": invoices,
-		"total": total_pending,
-		"total_done": total_done,
-		"total_pending_all_missing": total_pending_all_missing,
-		"total_partial": total_partial,
-	}
+def _empty_result(skip_counts):
+	result = {"invoices": []}
+	if not skip_counts:
+		result.update(
+			{
+				"total": 0,
+				"total_pending": 0,
+				"total_done": 0,
+				"total_pending_all_missing": 0,
+				"total_partial": 0,
+			}
+		)
+	return result
 
 
 # -------------------------------------------------------------------
@@ -243,49 +278,72 @@ def get_pending_pod_invoices(
 
 
 @frappe.whitelist()
-def save_pod_details(sales_invoice, pod_status=None, pod_date=None, pod_attachment=None):
+def save_pod_details(
+	sales_invoice,
+	delivered_qty=None,
+	pod_date=None,
+	pod_attachment=None,
+	remarks=None,
+	pod_status=None,  # ignored: the status is derived from the quantities
+):
 	"""
 	Save POD fields on the given Sales Invoice using db.set_value.
 	This works on submitted documents without triggering full document validation.
 
+	The status is not taken from the caller. It is worked out from the delivered
+	qty against the invoice qty (see overrides/pod_details.py). A blank
+	delivered_qty leaves the stored qty and status untouched, so a row can be
+	saved in parts.
+
 	Args:
 		sales_invoice (str): Name of the Sales Invoice
-		pod_status (str): One of: Delivered, Partially Delivered, Not Delivered (or blank)
+		delivered_qty (float|str): Delivered quantity, blank to leave unchanged
 		pod_date (str): Date string YYYY-MM-DD (or blank)
 		pod_attachment (str): URL/path of the attachment (or blank)
+		remarks (str): Free text (or blank)
 
 	Returns:
-		dict: {success: True, all_filled: True/False}
+		dict: {success, all_filled, status, difference_qty}
 	"""
 	_require_dashboard_access()
 
-	if not frappe.db.exists("Sales Invoice", sales_invoice):
+	si = frappe.db.get_value(
+		"Sales Invoice",
+		sales_invoice,
+		["docstatus", "total_qty", "bns_pod_status", "bns_pod_delivered_qty"],
+		as_dict=True,
+	)
+	if not si:
 		frappe.throw(_("Sales Invoice {0} not found.").format(sales_invoice))
 
-	# Validate pod_status is one of allowed values if provided
-	allowed_statuses = ["", "Delivered", "Partially Delivered", "Not Delivered"]
-	if pod_status and pod_status not in allowed_statuses:
-		frappe.throw(_("Invalid POD Status: {0}").format(pod_status))
-
-	# Validate that the invoice is submitted (docstatus=1) — security guard
-	doc_status = frappe.db.get_value("Sales Invoice", sales_invoice, "docstatus")
-	if doc_status != 1:
+	# Security guard: only submitted invoices
+	if si.docstatus != 1:
 		frappe.throw(_("POD details can only be updated for submitted Sales Invoices."))
 
-	# Use frappe.db.set_value to surgically update ONLY the 3 POD fields.
+	status = si.bns_pod_status or ""
+	delivered = flt(si.bns_pod_delivered_qty)
+	values = {
+		"bns_pod_date": pod_date or None,
+		"bns_pod_attachment": pod_attachment or "",
+		"bns_pod_remarks": remarks or "",
+		"bns_pod_invoice_qty": flt(si.total_qty),
+	}
+
+	if delivered_qty not in (None, ""):
+		delivered = flt(delivered_qty)
+		# A qty typed on the dashboard is deliberate, so 0 means Not Delivered
+		status, __ = apply_pod_rules(si.total_qty, delivered, status, zero_means_not_delivered=True)
+		values["bns_pod_status"] = status
+		values["bns_pod_delivered_qty"] = delivered
+
+	difference = flt(si.total_qty) - delivered
+	values["bns_pod_difference_qty"] = difference
+
+	# Use frappe.db.set_value to surgically update ONLY the POD fields.
 	# DO NOT use doc.save() here — submitted Sales Invoices have many validate/
 	# before_save hooks (internal customer checks, GST validations, etc.) that
 	# modify unrelated fields, which then appear as dirty/"Not Saved" on next open.
-	frappe.db.set_value(
-		"Sales Invoice",
-		sales_invoice,
-		{
-			"bns_pod_status": pod_status or "",
-			"bns_pod_date": pod_date or None,
-			"bns_pod_attachment": pod_attachment or "",
-		},
-		update_modified=False,
-	)
+	frappe.db.set_value("Sales Invoice", sales_invoice, values, update_modified=False)
 	frappe.db.commit()
 
 	# Programmatically link the file attachment if uploaded as unattached
@@ -293,20 +351,19 @@ def save_pod_details(sales_invoice, pod_status=None, pod_date=None, pod_attachme
 		file_doc = frappe.db.get_value(
 			"File",
 			{"file_url": pod_attachment, "attached_to_name": ("in", ["", None])},
-			"name"
+			"name",
 		)
 		if file_doc:
 			frappe.db.set_value(
 				"File",
 				file_doc,
-				{
-					"attached_to_doctype": "Sales Invoice",
-					"attached_to_name": sales_invoice
-				},
-				update_modified=False
+				{"attached_to_doctype": "Sales Invoice", "attached_to_name": sales_invoice},
+				update_modified=False,
 			)
 
-	# Check if all 3 fields are now filled
-	all_filled = bool(pod_status and pod_date and pod_attachment)
-
-	return {"success": True, "all_filled": all_filled}
+	return {
+		"success": True,
+		"all_filled": is_pod_complete(status, delivered, pod_date, pod_attachment),
+		"status": status,
+		"difference_qty": difference,
+	}
