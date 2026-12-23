@@ -62,6 +62,7 @@ frappe.ui.form.on('Sales Invoice', {
 
     // POD: preview what the server will set when the delivered qty is saved
     bns_pod_delivered_qty: function(frm) {
+        if (frm.doc.is_return) return;  // returns carry no POD
         const total = flt(frm.doc.total_qty);
         const qty = flt(frm.doc.bns_pod_delivered_qty);
         if (qty > total) {
@@ -90,7 +91,7 @@ frappe.ui.form.on('Sales Invoice', {
         });
 
         // Keep the read-only POD quantities in step with the invoice (display only, not marked dirty)
-        if (frm.doc.docstatus === 1) {
+        if (frm.doc.docstatus === 1 && !frm.doc.is_return) {
             const pod_total = flt(frm.doc.total_qty);
             const pod_diff = flt(pod_total - flt(frm.doc.bns_pod_delivered_qty));
             if (flt(frm.doc.bns_pod_invoice_qty) !== pod_total) {

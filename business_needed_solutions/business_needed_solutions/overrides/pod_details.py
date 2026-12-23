@@ -128,6 +128,11 @@ def apply_pod_rules(total_qty, delivered_qty, status, zero_means_not_delivered=F
 
 def sync_pod_fields(doc, method=None):
 	"""Sales Invoice before_submit / before_update_after_submit: keep POD fields consistent."""
+	# A return (credit note) carries no POD, and its qty is negative, so the rules below
+	# would call a 0 delivered qty "more than" the invoice qty.
+	if doc.get("is_return"):
+		return
+
 	status, difference = apply_pod_rules(
 		doc.total_qty, doc.get("bns_pod_delivered_qty"), doc.get("bns_pod_status")
 	)
