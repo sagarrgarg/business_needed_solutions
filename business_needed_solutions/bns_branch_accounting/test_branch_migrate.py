@@ -334,6 +334,104 @@ class TestMigrate(MigrateBase):
 		self.assertFalse(branch.get_migration_verified_on())
 
 
+class TestFromDate(MigrateBase):
+	"""The from-date defaults to the cutoffs and never reaches into closed periods."""
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.set_single_value(branch.SETTINGS, "accounting_rewrite_cutoff_fy", None)
+
+	def _rewrite_cutoff(self, fiscal_year):
+		frappe.db.set_single_value(branch.SETTINGS, "accounting_rewrite_cutoff_fy", fiscal_year)
+
+	def _pcv(self, end, company=COMPANY):
+		doc = frappe.get_doc(
+			{
+				"doctype": "Period Closing Voucher",
+				"company": company,
+				"period_start_date": f"{end[:4]}-01-01",
+				"period_end_date": end,
+				"transaction_date": end,
+			}
+		)
+		doc.docstatus = 1
+		return _raw_insert(doc).name
+
+	def _accounting_period(self, start, end, closed=1):
+		doc = frappe.get_doc(
+			{
+				"doctype": "Accounting Period",
+				"period_name": "BNS Branch Test Period",
+				"company": COMPANY,
+				"start_date": start,
+				"end_date": end,
+				"closed_documents": [{"document_type": "Journal Entry", "closed": closed}],
+			}
+		)
+		return _raw_insert(doc).name
+
+	def test_no_cutoff_and_no_closing_means_every_row(self):
+		resolved = branch_migrate.resolve_from_date()
+		self.assertIsNone(resolved.date)
+		report = branch_migrate.migrate(commit=True)
+		self.assertIsNone(report["from_date"])
+		self.assertEqual(self._val("old_gl", "cost_center"), self.cc_b)
+
+	def test_default_is_the_rewrite_cutoff(self):
+		self._rewrite_cutoff("_Test Fiscal Year 2026")
+		resolved = branch_migrate.resolve_from_date()
+		self.assertEqual(str(resolved.date), "2026-01-01")
+		self.assertIn("Accounting Rewrite Cutoff", resolved.reason)
+		report = branch_migrate.migrate(commit=True)
+		self.assertEqual(str(report["from_date"]), "2026-01-01")
+		self.assertIn("Accounting Rewrite Cutoff", report["from_date_reason"])
+		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
+		self.assertEqual(self._val("je_gl", "cost_center"), self.cc_a)
+
+	def test_default_is_the_day_after_the_last_closing(self):
+		pcv = self._pcv("2026-03-31")
+		self._pcv("2026-06-30", company="_Test Company")  # not a branch company
+		self._rewrite_cutoff("_Test Fiscal Year 2026")
+		resolved = branch_migrate.resolve_from_date()
+		self.assertEqual(str(resolved.date), "2026-04-01")
+		self.assertIn(pcv, resolved.reason)
+
+	def test_later_rewrite_cutoff_wins_over_closing(self):
+		self._pcv("2025-06-30")
+		self._rewrite_cutoff("_Test Fiscal Year 2026")
+		self.assertEqual(str(branch_migrate.resolve_from_date().date), "2026-01-01")
+
+	def test_default_skips_a_closed_accounting_period(self):
+		name = self._accounting_period("2026-01-01", "2026-06-30")
+		resolved = branch_migrate.resolve_from_date()
+		self.assertEqual(str(resolved.date), "2026-07-01")
+		self.assertIn(name, resolved.reason)
+
+	def test_from_date_before_last_closing_is_refused(self):
+		self._pcv("2025-12-31")
+		before = self._state()
+		with self.assertRaisesRegex(frappe.ValidationError, "Period Closing Voucher"):
+			branch_migrate.migrate(from_date="2025-04-01")
+		with self.assertRaisesRegex(frappe.ValidationError, "Period Closing Voucher"):
+			branch_migrate.migrate(from_date="2025-04-01", commit=True)
+		self.assertEqual(before, self._state())
+		report = branch_migrate.migrate(from_date="2026-01-01", commit=True)
+		self.assertTrue(report["ok"], report["checks"])
+
+	def test_from_date_inside_closed_accounting_period_is_refused(self):
+		self._accounting_period("2026-01-01", "2026-06-30")
+		with self.assertRaisesRegex(frappe.ValidationError, "Accounting Period"):
+			branch_migrate.migrate(from_date="2026-03-01")
+		# An open (unticked) period does not count.
+		frappe.db.sql("UPDATE `tabClosed Document` SET closed = 0 WHERE document_type = 'Journal Entry'")
+		self.assertIsNone(branch_migrate.resolve_from_date().date)
+
+	def test_explicit_later_date_is_kept(self):
+		self._pcv("2025-12-31")
+		resolved = branch_migrate.resolve_from_date("2026-02-01")
+		self.assertEqual(str(resolved.date), "2026-02-01")
+
+
 class TestPreconditions(MigrateBase):
 	def test_commit_needs_maintenance_mode(self):
 		self.preconditions.stop()
