@@ -18,7 +18,7 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import flt
 
-from business_needed_solutions.bns_branch_accounting import branch, branch_assets
+from business_needed_solutions.bns_branch_accounting import branch
 from business_needed_solutions.bns_branch_accounting.test_branch_dimension import (
 	ABBR,
 	ADDR_A,
@@ -208,6 +208,20 @@ class TestDocumentLedger(LedgerBase):
 		for doctype in ("Sales Invoice", "Purchase Invoice", "Delivery Note", "Purchase Receipt"):
 			with self.subTest(doctype=doctype):
 				d = self._submitted(doctype, self.cc_b, WH_B)
+				self.assertLedgerOnBranch(d, self.cc_b, LOC_B)
+
+	def test_round_off_row_carries_branch(self):
+		# ERPNext posts the round-off row on the invoice's header cost centre
+		# (accounts_controller / sales_invoice make_gle_for_rounding_adjustment).
+		for doctype in ("Sales Invoice", "Purchase Invoice"):
+			with self.subTest(doctype=doctype):
+				d = make_doc(doctype, cost_center=self.cc_b, warehouse=WH_B, save=False)
+				d.items[0].rate = 99.67
+				d.insert(ignore_permissions=True)
+				d.submit()
+				self.assertTrue(flt(d.rounding_adjustment), d.rounding_adjustment)
+				rows = gl_rows(d)
+				self.assertIn(frappe.get_cached_value("Company", COMPANY, "round_off_account"), {r.account for r in rows})
 				self.assertLedgerOnBranch(d, self.cc_b, LOC_B)
 
 	def test_returns(self):
