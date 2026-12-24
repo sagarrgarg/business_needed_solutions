@@ -289,8 +289,9 @@ class TestMigrate(MigrateBase):
 		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
 		self.assertEqual(self._val("old_rows", "cost_center"), self.default_cc)
 
-	def test_from_date_leaves_undated_tables(self):
-		# No posting or transaction date: a from-date cannot tell old from new.
+	def test_from_date_still_moves_setup_records(self):
+		# Setup records (no date of their own) say where things belong now: a
+		# from-date, which protects old entries, does not apply to them.
 		profile = _raw_insert(
 			frappe.get_doc(
 				{
@@ -306,17 +307,36 @@ class TestMigrate(MigrateBase):
 				{
 					"doctype": "Journal Entry Template",
 					"company": COMPANY,
-					"accounts": [{"account": EXPENSE, "cost_center": self.default_cc, "location": LOC_A}],
+					"accounts": [{"account": EXPENSE, "cost_center": None, "location": LOC_A}],
 				}
 			)
 		)
 		report = branch_migrate.migrate(from_date="2026-01-01", commit=True)
-		self.assertEqual(frappe.db.get_value("POS Profile", profile.name, "cost_center"), self.default_cc)
+		self.assertTrue(report["ok"], report["checks"])
+		self.assertEqual(frappe.db.get_value("POS Profile", profile.name, "cost_center"), self.cc_a)
 		row = template.accounts[0].name
-		self.assertEqual(frappe.db.get_value("Journal Entry Template Account", row, "cost_center"), self.default_cc)
-		self.assertIn("tabPOS Profile", report["undated"])
-		self.assertIn("tabJournal Entry Template Account (rows of Journal Entry Template)", report["undated"])
-		self.assertEqual(self._val("je_gl", "cost_center"), self.cc_a)
+		self.assertEqual(frappe.db.get_value("Journal Entry Template Account", row, "cost_center"), self.cc_a)
+		self.assertIn("tabPOS Profile", report["setup"])
+		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
+
+	def test_from_date_dates_asset_value_adjustment_by_its_date(self):
+		def ava(day):
+			return _raw_insert(
+				frappe.get_doc(
+					{
+						"doctype": "Asset Value Adjustment",
+						"company": COMPANY,
+						"date": day,
+						"location": LOC_A,
+						"cost_center": self.default_cc,
+					}
+				)
+			).name
+
+		old, new = ava("2025-06-01"), ava("2026-06-01")
+		branch_migrate.migrate(from_date="2026-01-01", commit=True)
+		self.assertEqual(frappe.db.get_value("Asset Value Adjustment", old, "cost_center"), self.default_cc)
+		self.assertEqual(frappe.db.get_value("Asset Value Adjustment", new, "cost_center"), self.cc_a)
 
 	def test_undo_restores_exactly(self):
 		before = self._state()
@@ -661,12 +681,16 @@ class TestPreconditions(MigrateBase):
 		with self.assertRaisesRegex(frappe.ValidationError, "Repost Item Valuation"):
 			branch_migrate.undo(commit=True)
 
-	def test_migrate_commit_refused_in_cost_center_mode(self):
+	def test_migrate_commit_allowed_in_cost_center_mode(self):
+		# After the switch a commit only fills what is still unallocated (records
+		# added later, setup records), as the fill hooks would; undo stays refused.
 		frappe.db.set_single_value(branch.SETTINGS, "branch_dimension", "Cost Center")
 		branch.clear_branch_cache()
-		branch_migrate.migrate()  # a dry run is fine
+		report = branch_migrate.migrate(commit=True)
+		self.assertTrue(report["ok"], report["checks"])
+		self.assertEqual(self._val("je_gl", "cost_center"), self.cc_a)
 		with self.assertRaises(frappe.ValidationError):
-			branch_migrate.migrate(commit=True)
+			branch_migrate.start("undo", commit=1)
 
 	def test_not_ready_refused(self):
 		with patch.object(branch_migrate, "get_switch_problems", lambda **k: ["Location X needs a branch"]):
@@ -762,14 +786,14 @@ class TestSettingsApi(MigrateBase):
 		self.assertIn("check trial balance: FAILED", report)
 		self.assertIn("nobody is posting", report)
 
-	def test_uses_saved_from_date_and_lists_undated(self):
+	def test_uses_saved_from_date_and_lists_setup_records(self):
 		frappe.db.set_single_value(branch.SETTINGS, "branch_migrate_from_date", "2026-01-01")
 		_raw_insert(frappe.get_doc({"doctype": "POS Profile", "company": COMPANY, "location": LOC_A}))
 		branch_migrate.start("migrate", commit=1)
 		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
 		report = self._report()
 		self.assertIn("2026-01-01", report.splitlines()[1])
-		self.assertIn("Not migrated (no date column", report)
+		self.assertIn("Setup records (no date of their own)", report)
 		self.assertIn("tabPOS Profile", report)
 
 	def test_from_date_before_closing_refused_before_queueing(self):

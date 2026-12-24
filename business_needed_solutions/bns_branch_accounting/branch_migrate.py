@@ -29,8 +29,9 @@ migrate
    to, so the Cost Center mode fill hooks find it after the switch;
 5. fills billing_branch from billing_location, else from custom_destination
    on internal documents (exact Location name only);
-6. with a from-date leaves every earlier dated row untouched, and leaves
-   tables without a posting or transaction date alone (listed as undated);
+6. with a from-date leaves every earlier dated row untouched; setup records
+   with no date of their own (Asset, POS Profile, templates...) say where
+   things belong now, so they move whatever the from-date (listed as setup);
    a blank from-date defaults, for each company, to the later of the
    Accounting Rewrite Cutoff and the day after the company's last closed
    period (Period Closing Voucher or closed Accounting Period); a from-date
@@ -240,17 +241,6 @@ def _date_filter(date_expr, company_expr, dates) -> tuple[str, dict]:
 	return f" AND {date_expr} >= (CASE {company_expr} {' '.join(whens)} ELSE '0001-01-01' END)", params
 
 
-def _undated_filter(company_expr, dates):
-	"""For a table without a date: (" AND ...", params) limiting it to companies
-	with no from-date, or None when every company has one (leave the table)."""
-	dated = tuple(sorted(c for c, d in dates.items() if d))
-	if not dated:
-		return "", {}
-	if len(dated) == len(dates):
-		return None
-	return f" AND {company_expr} NOT IN %(fd_dated)s", {"fd_dated": dated}
-
-
 # ---------------------------------------------------------------------------
 # Create Branch Cost Centers
 # ---------------------------------------------------------------------------
@@ -355,7 +345,7 @@ def _columns_by_table() -> dict:
 		"""SELECT table_name, column_name FROM information_schema.columns
 		WHERE table_schema = DATABASE()
 		AND column_name IN ('location', 'cost_center', 'company', 'parent', 'parenttype',
-			'posting_date', 'transaction_date')"""
+			'posting_date', 'transaction_date', 'date', 'completion_date', 'closing_date')"""
 	)
 	cols = defaultdict(set)
 	for table, column in rows:
@@ -363,9 +353,18 @@ def _columns_by_table() -> dict:
 	return cols
 
 
-def _date_column(cols):
-	for c in ("posting_date", "transaction_date"):
-		if c in cols:
+# Dated records whose date column has another name. Every other table without a
+# posting or transaction date is a setup record (moved whatever the from-date).
+OWN_DATE_COLUMN = {
+	"tabAccount Closing Balance": "closing_date",
+	"tabAsset Repair": "completion_date",
+	"tabAsset Value Adjustment": "date",
+}
+
+
+def _date_column(cols, table):
+	for c in ("posting_date", "transaction_date", OWN_DATE_COLUMN.get(table)):
+		if c and c in cols:
 			return c
 	return None
 
@@ -383,7 +382,7 @@ def branch_tables() -> tuple[list[dict], list[str]]:
 		if not {"location", "cost_center"} <= c or table in EXCLUDED_TABLES:
 			continue
 		if "company" in c:
-			date_col = _date_column(c)
+			date_col = _date_column(c, table)
 			specs.append(
 				{
 					"table": table,
@@ -402,7 +401,7 @@ def branch_tables() -> tuple[list[dict], list[str]]:
 				if "company" not in pcols:
 					skipped.append(f"{table} (rows of {ptype})")
 					continue
-				pdate = _date_column(pcols)
+				pdate = _date_column(pcols, f"tab{ptype}")
 				scopes.append(
 					{
 						"join": f"INNER JOIN `tab{ptype}` p ON p.name = t.parent AND t.parenttype = %(ptype)s",
@@ -563,8 +562,6 @@ def migrate(from_date=None, commit=False) -> dict:
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Branch Cost Centers are not ready"))
 	if commit:
-		if get_branch_mode() == COST_CENTER:
-			frappe.throw(_("Branch Dimension is Cost Center: migrate only while it is Location."))
 		_require_commit_ok()
 		# An old stamp must not outlive a run that fails or stops: clear it and
 		# commit before the first data change; it is set again only when every
@@ -584,7 +581,7 @@ def migrate(from_date=None, commit=False) -> dict:
 		"listed": [],
 		"checks": {},
 		"skipped": [],
-		"undated": [],
+		"setup": [],
 		"from_date": from_date,
 		"from_date_reason": resolved.reason,
 		"company_from_dates": {c: (v.date, v.reason) for c, v in resolved.companies.items()},
@@ -616,18 +613,10 @@ def migrate(from_date=None, commit=False) -> dict:
 			if scope["date"]:
 				date_sql, date_params = _date_filter(scope["date"], scope["company"], dates)
 			else:
-				# With a from-date every earlier row stays as it is; a table
-				# without a date cannot tell earlier rows apart, so it is left
-				# (for the companies that have a from-date).
-				undated = _undated_filter(scope["company"], dates)
-				label = table + (f" (rows of {scope['params']['ptype']})" if scope["join"] else "")
-				if undated is None:
-					report["undated"].append(label)
-					echo(f"  not migrated (no date column): {label}")
-					continue
-				date_sql, date_params = undated
-				if date_sql:
-					report["undated"].append(label + " " + _("(companies with a from-date)"))
+				# A setup record: where it belongs now, whatever the from-date.
+				date_sql, date_params = "", {}
+				if any(dates.values()):
+					report["setup"].append(table + (f" (rows of {scope['params']['ptype']})" if scope["join"] else ""))
 			params.update(date_params)
 			from_where = (
 				f"FROM `{table}` t {scope['join']} {MIRROR_JOIN.format(company=scope['company'])} "
@@ -1024,14 +1013,14 @@ def _undo_scopes(table, field_rows_sql, params, cols) -> list[dict]:
 	doctype). A scope without company or date can never be in a closed period."""
 	c = cols.get(table, set())
 	if "company" in c:
-		date_col = _date_column(c)
+		date_col = _date_column(c, table)
 		return [{"join": "", "where": "", "params": {}, "company": "t.company", "date": f"t.{date_col}" if date_col else None}]
 	if "parenttype" not in c:
 		return [{"join": "", "where": "", "params": {}, "company": None, "date": None}]
 	scopes = []
 	for (ptype,) in frappe.db.sql(f"SELECT DISTINCT t.parenttype {field_rows_sql}", params):
 		pcols = cols.get(f"tab{ptype}", set())
-		pdate = _date_column(pcols)
+		pdate = _date_column(pcols, f"tab{ptype}")
 		if "company" not in pcols or not pdate:
 			scopes.append(
 				{"join": "", "where": " AND t.parenttype <=> %(ptype)s", "params": {"ptype": ptype}, "company": None, "date": None}
@@ -1231,8 +1220,6 @@ def start(operation, commit=0):
 		# refuses a closed-period date before anything is queued.
 		kwargs["from_date"] = _saved_from_date()
 		resolve_from_date(kwargs["from_date"])
-		if commit and get_branch_mode() == COST_CENTER:
-			frappe.throw(_("Branch Dimension is Cost Center: migrate only while it is Location."))
 	else:
 		kwargs["run_id"] = last_run_id()
 		if not kwargs["run_id"]:
@@ -1390,10 +1377,10 @@ def format_report(operation, commit, result, started=None, user=None) -> str:
 		add(_("Warehouses linked to several branches (set Warehouse > Cost Center to choose one):"))
 		for w in result["ambiguous_warehouses"]:
 			add(f"  {w}")
-	if result.get("undated"):
+	if result.get("setup"):
 		add("")
-		add(_("Not migrated (no date column, a from-date applies):"))
-		for t in result["undated"]:
+		add(_("Setup records (no date of their own), moved whatever the from-date:"))
+		for t in result["setup"]:
 			add(f"  {t}")
 	if result.get("skipped"):
 		add("")

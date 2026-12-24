@@ -53,8 +53,9 @@ background (one at a time) and writes its report to *Last Migration Report*.
    with neither, every row is migrated. The effective date and its reason show under the field and at the top of every
    report. A date inside a closed period is refused: a Period Closing Voucher closes Profit and
    Loss per cost centre, so moving a closed year's rows would leave it not netting to zero per
-   cost centre. When a from-date applies, tables with no posting or transaction date (assets,
-   POS profiles, templates and the like) are left alone and listed as not migrated.
+   cost centre. Setup records with no date of their own (assets, POS profiles, templates and
+   the like) say where things belong now, so they move whatever the from-date and are listed
+   as setup records. Asset repairs and value adjustments follow the from-date by their own date.
 
 5. **Dry run.** Press *Migrate: Dry Run* and read what it would change and what it would leave
    without a branch.
@@ -82,8 +83,9 @@ background (one at a time) and writes its report to *Last Migration Report*.
 
 Set Branch Dimension back to *Location* (allowed at any time). To restore the old cost centres as
 well, press *Undo Last Migration*: it shows what the last run would restore, then *Undo (Commit)*
-restores it and clears *Branch Migration Verified On*. Press it again for an earlier run. Undo and
-*Migrate: Commit* are refused while Branch Dimension is *Cost Center*.
+restores it and clears *Branch Migration Verified On*. Press it again for an earlier run. Undo is
+refused while Branch Dimension is *Cost Center*. *Migrate: Commit* may run again after the switch:
+it only fills what is still unallocated, such as setup records added or missed later.
 
 Undo restores each backed-up value that still holds the migrated value. It keeps any value
 changed by hand since, and reports how many. Rows dated inside a period closed after the

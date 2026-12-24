@@ -596,7 +596,7 @@ frappe.ui.form.on('BNS Branch Accounting Settings', {
 
     var group = __('Branch Migration');
     var cost_center_mode = frm.doc.branch_dimension === 'Cost Center';
-    var blocked_msg = __('Branch Dimension is Cost Center. Set it back to Location and save first.');
+    var blocked_msg = __('Branch Dimension is Cost Center. Set it back to Location and save before undoing.');
 
     frm.add_custom_button(__('Create Branch Cost Centers'), function() {
       bns_branch_run(frm, 'create_cost_centers', 0, function(data) {
@@ -612,8 +612,7 @@ frappe.ui.form.on('BNS Branch Accounting Settings', {
       bns_branch_run(frm, 'migrate', 0, function(data) { bns_branch_report_dialog(frm, data); });
     }, group);
 
-    const commit_btn = frm.add_custom_button(__('Migrate: Commit'), function() {
-      if (cost_center_mode) return frappe.msgprint(blocked_msg);
+    frm.add_custom_button(__('Migrate: Commit'), function() {
       frappe.confirm(
         __('This writes the branch Cost Center onto every document row, ledger entry and asset from the From Date shown under Migrate From Date. Every changed value is backed up and can be undone. Run it when nobody is posting: postings made while it runs make the checks fail and the site stays unverified. Continue?'),
         function() {
@@ -637,9 +636,7 @@ frappe.ui.form.on('BNS Branch Accounting Settings', {
     }, group);
 
     if (cost_center_mode) {
-      [commit_btn, undo_btn].forEach(function($btn) {
-        $btn.addClass('disabled').attr('title', blocked_msg);
-      });
+      undo_btn.addClass('disabled').attr('title', blocked_msg);
     }
   },
 
