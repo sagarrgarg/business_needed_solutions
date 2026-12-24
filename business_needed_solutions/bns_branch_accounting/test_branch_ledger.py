@@ -374,6 +374,116 @@ class TestInternalTransferLedger(LedgerBase):
 		self.assertPairOnBranches(si, pr)
 
 
+class TestAssetTransferCostCentres(LedgerBase):
+	"""Dispatch, receipt, cancel receipt, cancel dispatch through the BNS hooks.
+
+	Only the document plumbing is patched (which rows hold an asset, the Asset
+	Movement records); the cost-centre moves are the real code.
+	"""
+
+	ASSET = "_T-Asset-00002"
+
+	def setUp(self):
+		super().setUp()
+		if not frappe.db.exists("Asset", self.ASSET):
+			self.skipTest("test asset not present on this site")
+		if not frappe.db.exists("Cost Center", f"{TRANSIT_CC_NAME} - {ABBR}"):
+			frappe.get_doc(
+				{
+					"doctype": "Cost Center",
+					"cost_center_name": TRANSIT_CC_NAME,
+					"parent_cost_center": ROOT_CC,
+					"company": COMPANY,
+					"is_group": 0,
+				}
+			).insert(ignore_permissions=True)
+		self.transit = f"{TRANSIT_CC_NAME} - {ABBR}"
+		frappe.db.set_single_value(branch.SETTINGS, "asset_in_transit_cost_center", self.transit)
+		frappe.db.set_value(
+			"Asset",
+			self.ASSET,
+			{
+				"cost_center": self.cc_a,
+				"bns_in_transit": 0,
+				"bns_dispatch_cost_center": None,
+				"bns_pre_transfer_cost_center": None,
+			},
+			update_modified=False,
+		)
+		self.sender = frappe._dict(
+			doctype="Delivery Note",
+			name="BNS-TEST-ASSET-DN",
+			company=COMPANY,
+			posting_date=POSTING_DATE,
+			billing_branch=self.cc_b,
+			billing_location=LOC_B,
+		)
+		self.receiver = frappe._dict(
+			doctype="Purchase Receipt",
+			name="BNS-TEST-ASSET-PR",
+			company=COMPANY,
+			posting_date=POSTING_DATE,
+			cost_center=self.cc_b,
+		)
+
+	def _asset(self):
+		return frappe.db.get_value(
+			"Asset",
+			self.ASSET,
+			["cost_center", "bns_in_transit", "bns_dispatch_cost_center", "bns_pre_transfer_cost_center"],
+			as_dict=True,
+		)
+
+	def _plumbing(self):
+		from business_needed_solutions.bns_branch_accounting import utils
+
+		rows = [{"asset": self.ASSET, "item": frappe._dict()}]
+		return (
+			patch.object(utils, "_bns_asset_transfer_active", return_value=True),
+			patch.object(utils, "is_bns_internal_transfer", return_value=True),
+			patch.object(utils, "_voucher_owns_sle", return_value=True),
+			patch.object(utils, "is_after_accounting_rewrite_cutoff", return_value=True),
+			patch.object(utils, "_bns_asset_transfer_rows", return_value=rows),
+			patch.object(utils, "_bns_create_asset_movement", return_value="AM-TEST"),
+			patch.object(utils, "_bns_cancel_movements_for", return_value={self.ASSET}),
+			patch.object(utils, "_bns_in_transit_location", return_value="BNS In Transit"),
+		)
+
+	def test_dispatch_receipt_and_both_cancels(self):
+		from contextlib import ExitStack
+
+		from business_needed_solutions.bns_branch_accounting import utils
+
+		with ExitStack() as stack:
+			for p in self._plumbing():
+				stack.enter_context(p)
+
+			utils.bns_guard_asset_in_transit(self.sender)
+			utils.bns_create_asset_transfer_movement(self.sender)
+			a = self._asset()
+			self.assertEqual(a.cost_center, self.transit, "dispatch: in transit")
+			self.assertEqual(a.bns_dispatch_cost_center, self.cc_a)
+
+			utils.bns_apply_asset_transfer(self.receiver)
+			a = self._asset()
+			self.assertEqual(a.cost_center, self.cc_b, "receipt: receiver branch")
+			self.assertEqual(a.bns_pre_transfer_cost_center, self.transit)
+			self.assertEqual(a.bns_dispatch_cost_center, self.cc_a, "sender kept for a dispatch cancel")
+			self.assertFalse(a.bns_in_transit)
+
+			utils.bns_revert_asset_transfer(self.receiver)
+			a = self._asset()
+			self.assertEqual(a.cost_center, self.transit, "cancel receipt: back in transit")
+			self.assertFalse(a.bns_pre_transfer_cost_center)
+			self.assertTrue(a.bns_in_transit)
+
+			utils.bns_cancel_asset_transfer_movement(self.sender)
+			a = self._asset()
+			self.assertEqual(a.cost_center, self.cc_a, "cancel dispatch: back to sender")
+			self.assertFalse(a.bns_dispatch_cost_center)
+			self.assertFalse(a.bns_in_transit)
+
+
 # ---------------------------------------------------------------------------
 # B. Cancelling keeps the branch
 # ---------------------------------------------------------------------------
