@@ -336,3 +336,18 @@ class TestBillingBranch(BranchTestBase):
 		doc = self._dn()
 		self._run(doc, internal=False)
 		self.assertFalse(doc.get("customer_address"))
+
+
+class TestBillingFieldsShown(BranchTestBase):
+	"""The form shows one billing field: Billing Location in Location mode,
+	Billing Branch in Cost Center mode."""
+
+	def test_one_billing_field_per_mode(self):
+		from business_needed_solutions.bns_branch_accounting.migration import CC_MODE_JS
+
+		for doctype in ("Delivery Note", "Sales Invoice", "Sales Order"):
+			meta = frappe.get_meta(doctype)
+			loc = meta.get_field("billing_location").depends_on or ""
+			self.assertIn(f"!({CC_MODE_JS})", loc, doctype)
+			self.assertIn("is_bns_internal_customer", loc, doctype)
+			self.assertIn(CC_MODE_JS, meta.get_field("billing_branch").depends_on or "", doctype)
