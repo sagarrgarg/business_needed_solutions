@@ -413,6 +413,65 @@ class TestDryRunMatchesCommit(MigrateBase):
 		self.assertNotIn("Payment Entry", dry)
 
 
+class TestBillingBranchFromAddress(MigrateBase):
+	"""An internal document with no billing Location takes the branch whose
+	address it is billed to."""
+
+	ADDR = "BNS Branch Migrate Test Address"
+
+	def setUp(self):
+		super().setUp()
+		if not frappe.db.exists("Address", self.ADDR):
+			doc = frappe.get_doc(
+				{
+					"doctype": "Address",
+					"address_title": self.ADDR,
+					"address_type": "Billing",
+					"address_line1": "1 Test Street",
+					"city": "Test City",
+					"country": "India",
+				}
+			)
+			doc.name = self.ADDR
+			doc.db_insert()
+		frappe.db.set_value("Cost Center", self.cc_b, "linked_address", self.ADDR)
+
+	def _internal_si(self, address, internal=1):
+		return _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Sales Invoice",
+					"company": COMPANY,
+					"customer": "_Test Registered Customer",
+					"posting_date": "2026-12-10",
+					"is_bns_internal_customer": internal,
+					"custom_destination": "Some City",
+					"customer_address": address,
+				}
+			)
+		).name
+
+	def test_billing_address_gives_the_branch(self):
+		si = self._internal_si(self.ADDR)
+		dry = branch_migrate.migrate()
+		self.assertNotIn(si, dry["unmatched_billing"]["Sales Invoice"])
+		branch_migrate.migrate(commit=True)
+		self.assertEqual(frappe.db.get_value("Sales Invoice", si, "billing_branch"), self.cc_b)
+
+	def test_external_document_untouched(self):
+		si = self._internal_si(self.ADDR, internal=0)
+		branch_migrate.migrate(commit=True)
+		self.assertFalse(frappe.db.get_value("Sales Invoice", si, "billing_branch"))
+
+	def test_address_of_two_branches_is_not_guessed(self):
+		frappe.db.set_value("Cost Center", self.cc_a, "linked_address", self.ADDR)
+		si = self._internal_si(self.ADDR)
+		dry = branch_migrate.migrate()
+		self.assertIn(si, dry["unmatched_billing"]["Sales Invoice"])
+		branch_migrate.migrate(commit=True)
+		self.assertFalse(frappe.db.get_value("Sales Invoice", si, "billing_branch"))
+
+
 class TestVerifiedStamp(MigrateBase):
 	"""A commit run clears the old stamp first; only a passing run sets it again."""
 

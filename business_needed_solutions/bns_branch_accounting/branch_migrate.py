@@ -936,9 +936,33 @@ def _derive(run, mirrors, dates, report, gl_delta):
 		frappe.db.commit()
 
 
+def _address_branch_sql() -> str | None:
+	"""(addr, company, cc) for every address that exactly one branch claims:
+	its mirror Location's linked address or its own. None when neither field exists."""
+	leaf = "m.is_group = 0 AND m.disabled = 0 AND IFNULL(m.mirror_location, '') != ''"
+	parts = []
+	if frappe.get_meta(LOCATION).has_field("linked_address"):
+		parts.append(
+			f"""SELECT l.linked_address AS addr, m.company, m.name AS cc FROM `tabLocation` l
+			INNER JOIN `tabCost Center` m ON m.mirror_location = l.name AND {leaf}
+			WHERE IFNULL(l.linked_address, '') != ''"""
+		)
+	if frappe.get_meta(COST_CENTER).has_field("linked_address"):
+		parts.append(
+			f"""SELECT m.linked_address AS addr, m.company, m.name AS cc FROM `tabCost Center` m
+			WHERE IFNULL(m.linked_address, '') != '' AND {leaf}"""
+		)
+	if not parts:
+		return None
+	return f"""SELECT x.addr, x.company, MIN(x.cc) AS cc FROM ({" UNION ".join(parts)}) x
+		GROUP BY x.addr, x.company HAVING COUNT(DISTINCT x.cc) = 1"""
+
+
 def _fill_billing_branch(run, dates, report):
-	"""billing_branch from billing_location, else (internal documents only)
-	from custom_destination when it is exactly a Location's name."""
+	"""billing_branch from billing_location; else, on internal documents, from
+	custom_destination when it is exactly a Location's name, else from the
+	billing address when exactly one branch has that address."""
+	addr_sql = _address_branch_sql()
 	for doctype in ("Delivery Note", "Sales Invoice", "Sales Order"):
 		meta = frappe.get_meta(doctype)
 		if not meta.has_field("billing_branch"):
@@ -947,29 +971,35 @@ def _fill_billing_branch(run, dates, report):
 		table = f"tab{doctype}"
 		date_col = "transaction_date" if doctype == "Sales Order" else "posting_date"
 		date_sql, params = _date_filter(f"t.{date_col}", "t.company", dates)
-		has_loc = meta.has_field("billing_location")
-		has_dest = meta.has_field("custom_destination")
 		internal = "IFNULL(t.is_bns_internal_customer, 0) = 1" if meta.has_field("is_bns_internal_customer") else "1 = 1"
-		exp = chg = 0
 		sources = []
-		if has_loc:
+		if meta.has_field("billing_location"):
 			sources.append("t.billing_location")
-		if has_dest:
+		if meta.has_field("custom_destination"):
 			sources.append(f"CASE WHEN {internal} THEN t.custom_destination END")
+		use_addr = bool(addr_sql) and meta.has_field("customer_address")
+		if not sources and not use_addr:
+			report["unmatched_billing"][doctype] = []
+			continue
+		joins, branch = "", []
 		if sources:
 			source = f"COALESCE({', '.join(f'NULLIF({s}, {chr(39)}{chr(39)})' for s in sources)})"
-			from_where = (
-				f"FROM `{table}` t INNER JOIN `tabCost Center` m ON m.mirror_location = {source} "
-				f"AND m.company = t.company AND m.is_group = 0 AND m.disabled = 0 "
-				f"WHERE IFNULL(t.billing_branch, '') = ''{date_sql}"
+			joins += (
+				f" LEFT JOIN `tabCost Center` m ON m.mirror_location = {source}"
+				" AND m.company = t.company AND m.is_group = 0 AND m.disabled = 0"
 			)
-			exp, chg = run.change(table, "billing_branch", "m.name", from_where, params)
+			branch.append("m.name")
+		if use_addr:
+			joins += f" LEFT JOIN ({addr_sql}) ab ON {internal} AND ab.addr = t.customer_address AND ab.company = t.company"
+			branch.append("ab.cc")
+		branch_expr = f"COALESCE({', '.join(branch)})" if len(branch) > 1 else branch[0]
+		base = f"FROM `{table}` t{joins} WHERE IFNULL(t.billing_branch, '') = ''{date_sql}"
+		exp, chg = run.change(table, "billing_branch", branch_expr, f"{base} AND {branch_expr} IS NOT NULL", params)
+		# Internal documents that name a destination none of the sources resolve.
 		unmatched = (
 			frappe.db.sql_list(
-				f"""SELECT t.name FROM `{table}` t WHERE IFNULL(t.billing_branch, '') = ''
-				AND {internal} AND ({' OR '.join(f"IFNULL({s}, '') != ''" for s in sources)})
-				AND NOT EXISTS (SELECT 1 FROM `tabCost Center` m WHERE m.mirror_location = {source}
-					AND m.company = t.company AND m.is_group = 0 AND m.disabled = 0){date_sql}""",
+				f"""SELECT t.name {base} AND {internal}
+				AND ({' OR '.join(f"IFNULL({s}, '') != ''" for s in sources)}) AND {branch_expr} IS NULL""",
 				params,
 			)
 			if sources
@@ -978,7 +1008,7 @@ def _fill_billing_branch(run, dates, report):
 		_record(report, f"{doctype} billing_branch", exp, chg, time.monotonic() - t0, run.commit)
 		report["unmatched_billing"][doctype] = unmatched
 		if unmatched:
-			echo(f"  {doctype}: {len(unmatched)} internal documents left without a billing branch (no exact match)")
+			echo(f"  {doctype}: {len(unmatched)} internal documents left without a billing branch (no match)")
 	if run.commit:
 		frappe.db.commit()
 
