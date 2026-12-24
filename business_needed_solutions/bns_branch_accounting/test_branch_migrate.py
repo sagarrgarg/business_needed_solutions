@@ -1,0 +1,363 @@
+"""Tests for the branch migration commands (branch_migrate.py). Made-up data.
+
+Everything runs inside the test transaction: frappe.db.commit is replaced by a
+no-op and the backup table is created once before the tests.
+
+    bench --site <site> run-tests --app business_needed_solutions \
+        --module business_needed_solutions.bns_branch_accounting.test_branch_migrate
+"""
+
+import csv
+import os
+import tempfile
+from unittest.mock import patch
+
+import frappe
+
+from business_needed_solutions.bns_branch_accounting import branch, branch_migrate
+from business_needed_solutions.bns_branch_accounting.test_branch_dimension import (
+	ABBR,
+	COMPANY,
+	LOC_A,
+	LOC_B,
+	ROOT_CC,
+	WH_B,
+	BranchTestBase,
+	ensure_location,
+	has_lbs_fields,
+)
+from business_needed_solutions.bns_branch_accounting.test_branch_fill import _raw_insert
+
+CASH = f"Cash - {ABBR}"
+EXPENSE = f"Freight and Forwarding Charges - {ABBR}"
+STOCK_ADJ = f"Stock Adjustment - {ABBR}"
+ITEM = "_Test Trading Goods 1"
+
+
+def _gl(voucher_type, voucher_no, account, debit, credit, cc, location=None, posting_date="2026-12-10"):
+	doc = frappe.get_doc(
+		{
+			"doctype": "GL Entry",
+			"company": COMPANY,
+			"posting_date": posting_date,
+			"account": account,
+			"debit": debit,
+			"credit": credit,
+			"debit_in_account_currency": debit,
+			"credit_in_account_currency": credit,
+			"cost_center": cc,
+			"location": location,
+			"voucher_type": voucher_type,
+			"voucher_no": voucher_no,
+			"is_cancelled": 0,
+		}
+	)
+	doc.name = frappe.generate_hash(length=10)
+	doc.db_insert()
+	return doc.name
+
+
+class MigrateBase(BranchTestBase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		branch_migrate.ensure_backup_table()  # DDL commits, so do it outside the tests
+
+	def setUp(self):
+		super().setUp()
+		self.preconditions = patch.object(branch_migrate, "commit_preconditions", lambda: [])
+		patches = [
+			patch.object(frappe.db, "commit", lambda *a, **k: None),
+			patch.object(branch_migrate, "ensure_backup_table", lambda: None),
+			patch.object(branch_migrate, "get_switch_problems", lambda **k: []),
+			patch.object(branch_migrate, "echo", lambda *a, **k: None),
+		]
+		for p in patches:
+			p.start()
+			self.addCleanup(p.stop)
+		self.preconditions.start()
+		frappe.db.set_value("Warehouse", WH_B, "cost_center", self.cc_b)
+		self.rows = {}
+		self._make_data()
+
+	def tearDown(self):
+		try:
+			self.preconditions.stop()
+		except RuntimeError:
+			pass
+		super().tearDown()
+
+	def _make_data(self):
+		d = self.default_cc
+		# Journal Entry with Location rows, and its ledger.
+		je = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Journal Entry",
+					"company": COMPANY,
+					"posting_date": "2026-12-10",
+					"voucher_type": "Journal Entry",
+					"accounts": [
+						{"account": EXPENSE, "debit": 100, "cost_center": d, "location": LOC_A},
+						{"account": CASH, "credit": 100, "cost_center": d, "location": LOC_A},
+					],
+				}
+			)
+		)
+		self.rows["je_rows"] = [("Journal Entry Account", r.name) for r in je.accounts]
+		self.rows["je_gl"] = [
+			("GL Entry", _gl("Journal Entry", je.name, EXPENSE, 100, 0, d, LOC_A)),
+			("GL Entry", _gl("Journal Entry", je.name, CASH, 0, 100, d, LOC_A)),
+		]
+		# An older one, for --from-date.
+		old = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Journal Entry",
+					"company": COMPANY,
+					"posting_date": "2025-04-10",
+					"voucher_type": "Journal Entry",
+					"accounts": [{"account": EXPENSE, "debit": 5, "cost_center": d, "location": LOC_B}],
+				}
+			)
+		)
+		self.rows["old_gl"] = [("GL Entry", _gl("Journal Entry", old.name, EXPENSE, 5, 0, d, LOC_B, "2025-04-10"))]
+		self.rows["old_rows"] = [("Journal Entry Account", old.accounts[0].name)]
+		# Stock Entry with no Location: branch from the warehouse.
+		se = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Stock Entry",
+					"company": COMPANY,
+					"posting_date": "2026-12-10",
+					"stock_entry_type": "Material Receipt",
+					"purpose": "Material Receipt",
+					"items": [{"item_code": ITEM, "qty": 1, "t_warehouse": WH_B, "cost_center": d}],
+				}
+			)
+		)
+		self.rows["se_rows"] = [("Stock Entry Detail", se.items[0].name)]
+		self.rows["se_gl"] = [
+			("GL Entry", _gl("Stock Entry", se.name, STOCK_ADJ, 50, 0, d)),
+			("GL Entry", _gl("Stock Entry", se.name, CASH, 0, 50, d)),
+		]
+
+		# Internal sales documents for billing_branch.
+		def sale(doctype, **kw):
+			doc = frappe.get_doc(
+				{
+					"doctype": doctype,
+					"company": COMPANY,
+					"customer": "_Test Registered Customer",
+					"posting_date": "2026-12-10",
+					**kw,
+				}
+			)
+			return _raw_insert(doc).name
+
+		self.rows["dn"] = [("Delivery Note", sale("Delivery Note", is_bns_internal_customer=1, billing_location=LOC_B))]
+		self.rows["si_dest"] = [
+			("Sales Invoice", sale("Sales Invoice", is_bns_internal_customer=1, custom_destination=LOC_A))
+		]
+		self.rows["si_unmatched"] = [
+			("Sales Invoice", sale("Sales Invoice", is_bns_internal_customer=1, custom_destination="Somewhere Else"))
+		]
+		self.rows["si_external"] = [
+			("Sales Invoice", sale("Sales Invoice", is_bns_internal_customer=0, custom_destination=LOC_A))
+		]
+
+	def _state(self):
+		out = {}
+		for key, refs in self.rows.items():
+			for doctype, name in refs:
+				if frappe.get_meta(doctype).has_field("billing_branch"):
+					fields = ["billing_branch", "cost_center", "location", "modified"]
+				else:
+					fields = ["cost_center", "location", "modified"]
+				out[(key, name)] = frappe.db.get_value(doctype, name, fields, as_dict=True)
+		return out
+
+	def _val(self, key, field, i=0):
+		doctype, name = self.rows[key][i]
+		return frappe.db.get_value(doctype, name, field)
+
+
+class TestMigrate(MigrateBase):
+	def test_dry_run_changes_nothing(self):
+		before = self._state()
+		report = branch_migrate.migrate()
+		self.assertEqual(before, self._state())
+		counts = {t["table"]: t["expected"] for t in report["tables"]}
+		self.assertGreaterEqual(counts.get("tabJournal Entry Account", 0), 2)
+		self.assertGreaterEqual(counts.get("tabGL Entry", 0), 2)
+
+	def test_commit_sets_branch_and_verifies(self):
+		before = self._state()
+		report = branch_migrate.migrate(commit=True)
+		self.assertTrue(report["ok"], report["checks"])
+		for key in ("je_rows", "je_gl"):
+			for i in range(len(self.rows[key])):
+				self.assertEqual(self._val(key, "cost_center", i), self.cc_a)
+				self.assertEqual(self._val(key, "location", i), LOC_A)  # Location kept
+		self.assertEqual(self._val("old_gl", "cost_center"), self.cc_b)
+		# Derived from the warehouse, Location filled with the mirror.
+		self.assertEqual(self._val("se_rows", "cost_center"), self.cc_b)
+		self.assertEqual(self._val("se_rows", "location"), LOC_B)
+		for i in range(2):
+			self.assertEqual(self._val("se_gl", "cost_center", i), self.cc_b)
+		# billing_branch
+		self.assertEqual(self._val("dn", "billing_branch"), self.cc_b)
+		self.assertEqual(self._val("si_dest", "billing_branch"), self.cc_a)
+		self.assertFalse(self._val("si_unmatched", "billing_branch"))
+		self.assertFalse(self._val("si_external", "billing_branch"))
+		self.assertIn(self.rows["si_unmatched"][0][1], report["unmatched_billing"]["Sales Invoice"])
+		# modified untouched
+		after = self._state()
+		for k, v in before.items():
+			self.assertEqual(v.modified, after[k].modified, k)
+		self.assertTrue(branch.get_migration_verified_on())
+
+	def test_warehouse_claimed_by_two_branches_is_not_guessed(self):
+		frappe.db.set_value("Cost Center", self.cc_a, "linked_warehouse", WH_B, update_modified=False)
+		frappe.db.set_value("Warehouse", WH_B, "cost_center", None)
+		report = branch_migrate.migrate(commit=True)
+		self.assertIn(WH_B, report["ambiguous_warehouses"])
+		self.assertEqual(self._val("se_rows", "cost_center"), self.default_cc)
+		# An explicit Warehouse cost centre settles it.
+		frappe.db.set_value("Warehouse", WH_B, "cost_center", self.cc_b)
+		branch_migrate.migrate(commit=True)
+		self.assertEqual(self._val("se_rows", "cost_center"), self.cc_b)
+
+	def test_linked_warehouse_gets_its_branch(self):
+		frappe.db.set_value("Warehouse", WH_B, "cost_center", None)
+		frappe.db.set_value("Cost Center", self.cc_b, "linked_warehouse", WH_B, update_modified=False)
+		# Only this branch may claim WH_B for the test.
+		frappe.db.sql(
+			"""UPDATE `tabCost Center` SET linked_warehouse = NULL
+			WHERE linked_warehouse = %s AND name != %s""",
+			(WH_B, self.cc_b),
+		)
+		if frappe.get_meta("Location").has_field("linked_warehouse"):
+			frappe.db.sql(
+				"UPDATE `tabLocation` SET linked_warehouse = NULL WHERE linked_warehouse = %s AND name != %s",
+				(WH_B, LOC_B),
+			)
+		branch_migrate.migrate(commit=True)
+		self.assertEqual(frappe.db.get_value("Warehouse", WH_B, "cost_center"), self.cc_b)
+		self.assertEqual(self._val("se_rows", "cost_center"), self.cc_b)
+		branch_migrate.undo(commit=True)
+		self.assertFalse(frappe.db.get_value("Warehouse", WH_B, "cost_center"))
+
+	def test_rerun_finds_nothing(self):
+		branch_migrate.migrate(commit=True)
+		report = branch_migrate.migrate()
+		ours = {"tabJournal Entry Account", "tabGL Entry", "tabStock Entry Detail"}
+		self.assertFalse([t for t in report["tables"] if t["table"] in ours and t["expected"]])
+		self.assertFalse([d for d in report["derived"] if d["expected"]])
+
+	def test_from_date_leaves_older_rows(self):
+		branch_migrate.migrate(from_date="2026-01-01", commit=True)
+		self.assertEqual(self._val("je_gl", "cost_center"), self.cc_a)
+		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
+		self.assertEqual(self._val("old_rows", "cost_center"), self.default_cc)
+
+	def test_undo_restores_exactly(self):
+		before = self._state()
+		branch_migrate.migrate(commit=True)
+		self.assertNotEqual(before, self._state())
+		result = branch_migrate.undo(commit=True)
+		self.assertEqual(before, self._state())
+		self.assertEqual(result["kept"], 0)
+		self.assertFalse(branch.get_migration_verified_on())
+
+	def test_undo_keeps_values_changed_after(self):
+		report = branch_migrate.migrate(commit=True)
+		doctype, name = self.rows["je_rows"][0]
+		frappe.db.set_value(doctype, name, "cost_center", self.cc_b, update_modified=False)
+		result = branch_migrate.undo(run_id=report["run_id"], commit=True)
+		self.assertEqual(frappe.db.get_value(doctype, name, "cost_center"), self.cc_b)
+		self.assertGreaterEqual(result["kept"], 1)
+		self.assertEqual(self._val("je_rows", "cost_center", 1), self.default_cc)
+
+	def test_undo_refused_in_cost_center_mode(self):
+		branch_migrate.migrate(commit=True)
+		frappe.db.set_single_value(branch.SETTINGS, "branch_dimension", "Cost Center")
+		branch.clear_branch_cache()
+		with self.assertRaises(frappe.ValidationError):
+			branch_migrate.undo(commit=True)
+
+	def test_ledger_check_catches_a_bad_total(self):
+		real = branch_migrate._gl_by_cost_center
+		calls = []
+
+		def skewed():
+			calls.append(1)
+			data = real()
+			if len(calls) > 1:  # after the migration
+				dr, cr = data.get(self.cc_a, [0, 0])
+				data[self.cc_a] = [dr + 1, cr]
+			return data
+
+		with patch.object(branch_migrate, "_gl_by_cost_center", skewed):
+			report = branch_migrate.migrate(commit=True)
+		self.assertFalse(report["ok"])
+		self.assertFalse(report["checks"]["ledger per cost centre"])
+		self.assertFalse(branch.get_migration_verified_on())
+
+
+class TestPreconditions(MigrateBase):
+	def test_commit_needs_maintenance_mode(self):
+		self.preconditions.stop()
+		with patch.dict(frappe.conf, {"maintenance_mode": 0}):
+			with self.assertRaisesRegex(frappe.ValidationError, "Maintenance mode"):
+				branch_migrate.migrate(commit=True)
+			with self.assertRaisesRegex(frappe.ValidationError, "Maintenance mode"):
+				branch_migrate.undo(commit=True)
+
+	def test_not_ready_refused(self):
+		with patch.object(branch_migrate, "get_switch_problems", lambda **k: ["Location X needs a branch"]):
+			with self.assertRaisesRegex(frappe.ValidationError, "Location X"):
+				branch_migrate.migrate()
+
+
+class TestCreateCostCenters(MigrateBase):
+	LOC_NEW = "BNS Branch Test Loc New"
+
+	def _csv(self, rows):
+		fd, path = tempfile.mkstemp(suffix=".csv")
+		with os.fdopen(fd, "w", newline="") as fh:
+			w = csv.DictWriter(fh, fieldnames=sorted({k for r in rows for k in r}))
+			w.writeheader()
+			w.writerows(rows)
+		self.addCleanup(os.remove, path)
+		return path
+
+	def test_dry_run_then_commit(self):
+		ensure_location(self.LOC_NEW, "BTN", None, None)
+		path = self._csv([{"location": self.LOC_NEW, "company": COMPANY, "cost_center_name": "BNS Branch Test New"}])
+		plan = branch_migrate.create_cost_centers(path)
+		self.assertEqual(len(plan["create"]), 1)
+		self.assertFalse(frappe.db.exists("Cost Center", {"mirror_location": self.LOC_NEW}))
+		branch_migrate.create_cost_centers(path, commit=True)
+		cc = frappe.db.get_value(
+			"Cost Center",
+			{"mirror_location": self.LOC_NEW},
+			["name", "is_group", "parent_cost_center", "branch_code"],
+			as_dict=True,
+		)
+		self.assertEqual(cc.is_group, 0)
+		self.assertEqual(cc.parent_cost_center, ROOT_CC)
+		if has_lbs_fields():
+			self.assertEqual(cc.branch_code, "BTN")
+
+	def test_existing_mirror_is_unchanged(self):
+		path = self._csv([{"location": LOC_A, "company": COMPANY}])
+		plan = branch_migrate.create_cost_centers(path)
+		self.assertEqual([n for n, _d in plan["unchanged"]], [self.cc_a])
+
+	def test_errors_block_commit(self):
+		path = self._csv([{"location": "No Such Location", "company": COMPANY}])
+		plan = branch_migrate.create_cost_centers(path)
+		self.assertTrue(plan["errors"])
+		with self.assertRaises(frappe.ValidationError):
+			branch_migrate.create_cost_centers(path, commit=True)

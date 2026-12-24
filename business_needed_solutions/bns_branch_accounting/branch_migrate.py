@@ -1,0 +1,824 @@
+"""
+BNS Branch Accounting - moving a site from Location to Cost Center branches.
+
+Three bench commands call this module; nothing runs it automatically:
+
+    bench --site X branch-create-cost-centers --file map.csv [--commit]
+    bench --site X branch-migrate [--from-date YYYY-MM-DD] [--commit]
+    bench --site X branch-migrate-undo [--run RUN_ID] [--commit]
+
+Without --commit they only report what would change. With --commit the site
+must be in maintenance mode and the repost queues must be empty.
+
+branch-migrate
+1. reads Location -> Cost Center from Cost Center.mirror_location;
+2. backs up (table, row, field, old value, new value) for every value it
+   changes, in `tabBNS Branch Migration Backup`;
+3. sets cost_center from location on every table that has both columns
+   (documents, their rows, GL Entry, Payment Ledger Entry, assets ...) with
+   set-based SQL that never touches `modified`; a rerun picks up where a
+   stopped run left off, because rows already on their branch are skipped;
+4. derives the branch for rows without a Location only where it is certain
+   (Stock Entry rows from their warehouse; Stock Reconciliation and Payment
+   Entry when everything is in one branch, with their ledger rows) and lists
+   what is left;
+   Warehouse.cost_center is set for each warehouse exactly one branch links
+   to, so the Cost Center mode fill hooks find it after the switch;
+5. fills billing_branch from billing_location, else from custom_destination
+   on internal documents (exact Location name only);
+6. with --from-date leaves every earlier dated row untouched;
+7. never deletes or clears a Location, renames, posts, cancels or reposts;
+8. checks changed = expected rows, ledger totals per cost centre = old totals
+   plus the moved rows, and unchanged trial balance, party balances and stock
+   balances; only then writes branch_migration_verified_on.
+
+branch-migrate-undo restores every backed-up value whose current value is still
+the migrated one (newest run first) and clears branch_migration_verified_on.
+"""
+
+from __future__ import annotations
+
+import csv
+import time
+from collections import defaultdict
+
+import frappe
+from frappe import _
+from frappe.utils import cint, flt, getdate, now_datetime
+
+from business_needed_solutions.bns_branch_accounting.branch import (
+	COST_CENTER,
+	LOCATION,
+	SETTINGS,
+	clear_branch_cache,
+	get_branch_mode,
+	get_switch_problems,
+)
+
+BACKUP = "BNS Branch Migration Backup"
+BACKUP_TABLE = f"tab{BACKUP}"
+# Tables with location + cost_center that must not be rewritten.
+EXCLUDED_TABLES = {"tabBudget", BACKUP_TABLE}
+LEDGER_TABLES = ("tabGL Entry", "tabPayment Ledger Entry")
+CHUNK = 500
+
+# Mirror branch for a row's Location, scoped to the row's company.
+MIRROR_JOIN = (
+	"INNER JOIN `tabCost Center` m ON m.mirror_location = t.location "
+	"AND m.company = {company} AND m.is_group = 0 AND m.disabled = 0"
+)
+
+
+def echo(msg=""):
+	print(msg, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Preconditions
+# ---------------------------------------------------------------------------
+
+
+def commit_preconditions() -> list[str]:
+	problems = []
+	if not cint(frappe.conf.get("maintenance_mode")):
+		problems.append(
+			_("Maintenance mode is off. Run: bench --site {0} set-maintenance-mode on").format(frappe.local.site)
+		)
+	queued = frappe.db.count("Repost Item Valuation", {"docstatus": 1, "status": ("in", ("Queued", "In Progress"))})
+	if queued:
+		problems.append(_("{0} Repost Item Valuation entries are queued or running.").format(queued))
+	if frappe.db.table_exists("Repost Payment Ledger"):
+		rpl = frappe.db.count("Repost Payment Ledger", {"docstatus": 1, "repost_status": "Queued"})
+		if rpl:
+			problems.append(_("{0} Repost Payment Ledger entries are queued.").format(rpl))
+	return problems
+
+
+def _require_commit_ok():
+	problems = commit_preconditions()
+	if problems:
+		frappe.throw("<br>".join(problems), title=_("Cannot commit"))
+
+
+# ---------------------------------------------------------------------------
+# branch-create-cost-centers
+# ---------------------------------------------------------------------------
+
+
+def _root_cost_center(company):
+	return frappe.db.get_value(
+		COST_CENTER, {"company": company, "is_group": 1, "parent_cost_center": ("is", "not set")}, "name"
+	) or frappe.db.get_value(COST_CENTER, {"company": company, "is_group": 1}, "name", order_by="lft asc")
+
+
+def create_cost_centers(file_path, commit=False) -> dict:
+	"""Create or update one leaf branch Cost Center per Location row of a CSV.
+
+	Columns: location, company (required); cost_center_name, parent_cost_center,
+	branch_code, linked_address, linked_warehouse, is_gstin_primary (optional;
+	code, address and warehouse default to the Location's).
+	"""
+	if commit:
+		_require_commit_ok()
+
+	with open(file_path, newline="", encoding="utf-8-sig") as fh:
+		rows = [{(k or "").strip(): (v or "").strip() for k, v in r.items()} for r in csv.DictReader(fh)]
+
+	loc_meta = frappe.get_meta(LOCATION)
+	loc_fields = [f for f in ("lbs_location_code", "linked_address", "linked_warehouse") if loc_meta.has_field(f)]
+	plan = {"create": [], "update": [], "unchanged": [], "errors": []}
+
+	for i, r in enumerate(rows, start=2):
+		location, company = r.get("location"), r.get("company")
+		if not location or not frappe.db.exists(LOCATION, location):
+			plan["errors"].append(_("line {0}: Location {1} not found").format(i, location or "''"))
+			continue
+		if not company or not frappe.db.exists("Company", company):
+			plan["errors"].append(_("line {0}: Company {1} not found").format(i, company or "''"))
+			continue
+		loc = frappe.db.get_value(LOCATION, location, loc_fields, as_dict=True) if loc_fields else frappe._dict()
+		code = loc.get("lbs_location_code")
+		values = {
+			"branch_code": r.get("branch_code") or code,
+			"mirror_location": location,
+			"linked_address": r.get("linked_address") or loc.get("linked_address"),
+			"linked_warehouse": r.get("linked_warehouse") or loc.get("linked_warehouse"),
+			"is_gstin_primary": cint(r.get("is_gstin_primary")),
+		}
+		if code and values["branch_code"] != code:
+			plan["errors"].append(_("line {0}: branch_code must equal the Location Code {1}").format(i, code))
+			continue
+		existing = frappe.db.get_value(COST_CENTER, {"mirror_location": location}, ["name", "company"], as_dict=True)
+		if existing:
+			if existing.company != company:
+				plan["errors"].append(
+					_("line {0}: {1} already mirrors {2} for {3}").format(i, existing.name, location, existing.company)
+				)
+				continue
+			current = frappe.db.get_value(COST_CENTER, existing.name, list(values), as_dict=True)
+			# An update fills or changes values; a blank never clears one.
+			diff = {k: v for k, v in values.items() if v and (current.get(k) or None) != v}
+			(plan["update"] if diff else plan["unchanged"]).append((existing.name, diff))
+			continue
+		parent = r.get("parent_cost_center") or _root_cost_center(company)
+		name = r.get("cost_center_name") or location
+		plan["create"].append((name, {"company": company, "parent_cost_center": parent, **values}))
+
+	echo(
+		f"Create: {len(plan['create'])}  Update: {len(plan['update'])}  "
+		f"Unchanged: {len(plan['unchanged'])}  Errors: {len(plan['errors'])}"
+	)
+	for name, vals in plan["create"]:
+		echo(f"  + {name}: {vals}")
+	for name, diff in plan["update"]:
+		echo(f"  ~ {name}: {diff}")
+	for err in plan["errors"]:
+		echo(f"  ! {err}")
+
+	if not commit:
+		echo("Dry run: nothing written. Add --commit to apply.")
+		return plan
+	if plan["errors"]:
+		frappe.throw(_("Fix the errors above first; nothing was written."))
+
+	for name, vals in plan["create"]:
+		frappe.get_doc({"doctype": COST_CENTER, "cost_center_name": name, "is_group": 0, **vals}).insert(
+			ignore_permissions=True
+		)
+	for name, diff in plan["update"]:
+		doc = frappe.get_doc(COST_CENTER, name)
+		doc.update(diff)
+		doc.save(ignore_permissions=True)
+	frappe.db.commit()
+	echo("Committed.")
+	return plan
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+
+def _columns_by_table() -> dict:
+	rows = frappe.db.sql(
+		"""SELECT table_name, column_name FROM information_schema.columns
+		WHERE table_schema = DATABASE()
+		AND column_name IN ('location', 'cost_center', 'company', 'parent', 'parenttype',
+			'posting_date', 'transaction_date')"""
+	)
+	cols = defaultdict(set)
+	for table, column in rows:
+		cols[table].add(column)
+	return cols
+
+
+def _date_column(cols):
+	for c in ("posting_date", "transaction_date"):
+		if c in cols:
+			return c
+	return None
+
+
+def branch_tables() -> tuple[list[dict], list[str]]:
+	"""Tables with both location and cost_center, and how to scope each.
+
+	Returns (specs, skipped). A spec is {table, scopes: [{join, params, company,
+	date}]}; a child table gets one scope per parent doctype (joined for its
+	company and date). skipped lists tables that have no company to scope by.
+	"""
+	cols = _columns_by_table()
+	specs, skipped = [], []
+	for table, c in sorted(cols.items()):
+		if not {"location", "cost_center"} <= c or table in EXCLUDED_TABLES:
+			continue
+		if "company" in c:
+			date_col = _date_column(c)
+			specs.append(
+				{
+					"table": table,
+					"scopes": [
+						{"join": "", "params": {}, "company": "t.company", "date": f"t.{date_col}" if date_col else None}
+					],
+				}
+			)
+			continue
+		scopes = []
+		if "parenttype" in c:
+			for (ptype,) in frappe.db.sql(
+				f"SELECT DISTINCT parenttype FROM `{table}` WHERE IFNULL(parenttype, '') != ''"
+			):
+				pcols = cols.get(f"tab{ptype}", set())
+				if "company" not in pcols:
+					skipped.append(f"{table} (rows of {ptype})")
+					continue
+				pdate = _date_column(pcols)
+				scopes.append(
+					{
+						"join": f"INNER JOIN `tab{ptype}` p ON p.name = t.parent AND t.parenttype = %(ptype)s",
+						"params": {"ptype": ptype},
+						"company": "p.company",
+						"date": f"p.{pdate}" if pdate else None,
+					}
+				)
+		if scopes:
+			specs.append({"table": table, "scopes": scopes})
+		elif "parenttype" not in c:
+			skipped.append(table)
+	return specs, skipped
+
+
+def mirror_map() -> dict:
+	"""{cost_center: mirror Location} for enabled leaf branch cost centres."""
+	return dict(
+		frappe.db.sql(
+			"""SELECT name, mirror_location FROM `tabCost Center`
+			WHERE IFNULL(mirror_location, '') != '' AND is_group = 0 AND disabled = 0"""
+		)
+	)
+
+
+# ---------------------------------------------------------------------------
+# Backup + update
+# ---------------------------------------------------------------------------
+
+
+def ensure_backup_table():
+	frappe.db.sql_ddl(
+		f"""CREATE TABLE IF NOT EXISTS `{BACKUP_TABLE}` (
+			`id` BIGINT AUTO_INCREMENT PRIMARY KEY,
+			`run_id` VARCHAR(40) NOT NULL,
+			`batch` INT NOT NULL,
+			`tab` VARCHAR(160) NOT NULL,
+			`row_name` VARCHAR(140) NOT NULL,
+			`field` VARCHAR(64) NOT NULL,
+			`old_value` VARCHAR(140) NULL,
+			`new_value` VARCHAR(140) NULL,
+			`restored` TINYINT NOT NULL DEFAULT 0,
+			`created` DATETIME(6) NULL,
+			KEY `run_batch` (`run_id`, `batch`),
+			KEY `tab_row` (`tab`, `row_name`)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
+	)
+
+
+class Run:
+	"""One migration run: id, commit flag and batch counter."""
+
+	def __init__(self, commit):
+		self.commit = commit
+		self.id = f"{now_datetime():%Y%m%d%H%M%S}-{frappe.generate_hash(length=6)}"
+		self.batch = 0
+
+	def change(self, table, field, new_expr, from_where, params) -> tuple[int, int]:
+		"""Back up then set `field` = new_expr on the rows of from_where.
+
+		from_where is "FROM `table` t [JOIN ...] WHERE ..." with the target
+		table as alias t; new_expr is an SQL expression over those aliases.
+		Returns (expected rows, changed rows).
+		"""
+		expected = frappe.db.sql(f"SELECT COUNT(*) {from_where}", params)[0][0]
+		if not self.commit or not expected:
+			return expected, 0
+		self.batch += 1
+		key = {"run_id": self.id, "batch": self.batch, "tab": table, "field": field}
+		frappe.db.sql(
+			f"""INSERT INTO `{BACKUP_TABLE}` (run_id, batch, tab, row_name, field, old_value, new_value, created)
+			SELECT %(run_id)s, %(batch)s, %(tab)s, t.name, %(field)s, t.`{field}`, {new_expr}, NOW(6)
+			{from_where}""",
+			{**params, **key},
+		)
+		on = "b.run_id = %(run_id)s AND b.batch = %(batch)s AND b.row_name = t.name"
+		frappe.db.sql(f"UPDATE `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on} SET t.`{field}` = b.new_value", key)
+		changed = frappe.db.sql(
+			f"SELECT COUNT(*) FROM `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on} WHERE t.`{field}` <=> b.new_value",
+			key,
+		)[0][0]
+		return expected, changed
+
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+
+def _balances():
+	"""Totals that the migration must not change."""
+	tb = {
+		(r[0], r[1]): (flt(r[2], 6), flt(r[3], 6))
+		for r in frappe.db.sql(
+			"""SELECT company, account, SUM(debit), SUM(credit) FROM `tabGL Entry`
+			WHERE is_cancelled = 0 GROUP BY company, account"""
+		)
+	}
+	party = {
+		(r[0], r[1], r[2], r[3]): flt(r[4], 6)
+		for r in frappe.db.sql(
+			"""SELECT company, account, party_type, party, SUM(amount) FROM `tabPayment Ledger Entry`
+			WHERE delinked = 0 GROUP BY company, account, party_type, party"""
+		)
+	}
+	stock = {
+		(r[0], r[1]): (flt(r[2], 6), flt(r[3], 6))
+		for r in frappe.db.sql(
+			"""SELECT warehouse, item_code, SUM(actual_qty), SUM(stock_value_difference)
+			FROM `tabStock Ledger Entry` WHERE is_cancelled = 0 GROUP BY warehouse, item_code"""
+		)
+	}
+	return {"trial balance": tb, "party balances": party, "stock balances": stock}
+
+
+def _gl_by_cost_center():
+	return {
+		r[0]: [flt(r[1]), flt(r[2])]
+		for r in frappe.db.sql("SELECT IFNULL(cost_center, ''), SUM(debit), SUM(credit) FROM `tabGL Entry` GROUP BY 1")
+	}
+
+
+def _note_gl_move(delta, from_where, new_expr, params):
+	"""Add the GL debit/credit about to move from old to new cost centre."""
+	for old, new, dr, cr in frappe.db.sql(
+		f"""SELECT IFNULL(t.cost_center, ''), {new_expr}, IFNULL(SUM(t.debit), 0), IFNULL(SUM(t.credit), 0)
+		{from_where} GROUP BY 1, 2""",
+		params,
+	):
+		delta[old][0] -= flt(dr)
+		delta[old][1] -= flt(cr)
+		delta[new][0] += flt(dr)
+		delta[new][1] += flt(cr)
+
+
+def _unallocated(alias, company_expr):
+	return (
+		f"(IFNULL({alias}.cost_center, '') = '' OR {alias}.cost_center = "
+		f"(SELECT c.cost_center FROM `tabCompany` c WHERE c.name = {company_expr}))"
+	)
+
+
+# ---------------------------------------------------------------------------
+# branch-migrate
+# ---------------------------------------------------------------------------
+
+
+def migrate(from_date=None, commit=False) -> dict:
+	"""See the module docstring. Returns a report dict (also printed)."""
+	started = time.monotonic()
+	from_date = getdate(from_date) if from_date else None
+	problems = get_switch_problems(check_verified=False)
+	if problems:
+		frappe.throw("<br>".join(problems), title=_("Branch Cost Centers are not ready"))
+	if commit:
+		_require_commit_ok()
+		ensure_backup_table()
+
+	run = Run(commit)
+	mirrors = mirror_map()
+	report = {"run_id": run.id, "tables": [], "derived": [], "unmatched_billing": {}, "listed": [], "checks": {}}
+	gl_before = _gl_by_cost_center()
+	before = _balances() if commit else None
+	gl_delta = defaultdict(lambda: [0.0, 0.0])
+
+	echo(
+		f"Run {run.id} ({'COMMIT' if commit else 'dry run'}), {len(mirrors)} branch cost centres"
+		+ (f", from {from_date}" if from_date else "")
+	)
+
+	# Step 3: every table with both location and cost_center.
+	specs, skipped = branch_tables()
+	for table in skipped:
+		echo(f"  skipped (no company to scope by): {table}")
+	for spec in specs:
+		table = spec["table"]
+		t0 = time.monotonic()
+		exp_total = chg_total = 0
+		for scope in spec["scopes"]:
+			params = dict(scope["params"])
+			date_sql = ""
+			if from_date and scope["date"]:
+				date_sql = f" AND {scope['date']} >= %(from_date)s"
+				params["from_date"] = from_date
+			from_where = (
+				f"FROM `{table}` t {scope['join']} {MIRROR_JOIN.format(company=scope['company'])} "
+				f"WHERE NOT (t.cost_center <=> m.name){date_sql}"
+			)
+			if table == "tabGL Entry":
+				_note_gl_move(gl_delta, from_where, "m.name", params)
+			e, c = run.change(table, "cost_center", "m.name", from_where, params)
+			exp_total += e
+			chg_total += c
+		if commit:
+			frappe.db.commit()
+		secs = time.monotonic() - t0
+		report["tables"].append({"table": table, "expected": exp_total, "changed": chg_total, "seconds": round(secs, 2)})
+		if exp_total:
+			echo(f"  {table}: {exp_total} rows" + (f", changed {chg_total}" if commit else "") + f" ({secs:.2f}s)")
+
+	# Steps 4 and 5.
+	_derive(run, mirrors, from_date, report, gl_delta)
+	_fill_billing_branch(run, from_date, report)
+
+	# What is still without a branch: GL rows with no Location, by voucher type.
+	date_sql = " AND g.posting_date >= %(from_date)s" if from_date else ""
+	report["listed"] = frappe.db.sql(
+		f"""SELECT g.voucher_type, COUNT(*) FROM `tabGL Entry` g
+		WHERE g.is_cancelled = 0 AND IFNULL(g.location, '') = ''
+		AND {_unallocated('g', 'g.company')}{date_sql}
+		GROUP BY g.voucher_type ORDER BY 2 DESC""",
+		{"from_date": from_date},
+	)
+	if report["listed"]:
+		echo("  Left without a branch (GL rows with no Location, by voucher type):")
+		for vtype, n in report["listed"]:
+			echo(f"    {vtype}: {n}")
+
+	if not commit:
+		echo(f"Dry run: nothing written ({time.monotonic() - started:.1f}s). Add --commit to apply.")
+		return report
+
+	# Step 8: checks.
+	checks = report["checks"]
+	checks["rows"] = all(t["expected"] == t["changed"] for t in report["tables"] + report["derived"])
+	gl_after = _gl_by_cost_center()
+	checks["ledger per cost centre"] = all(
+		abs(gl_before.get(cc, [0, 0])[i] + gl_delta.get(cc, [0, 0])[i] - gl_after.get(cc, [0, 0])[i]) < 0.005
+		for cc in set(gl_before) | set(gl_after) | set(gl_delta)
+		for i in (0, 1)
+	)
+	after = _balances()
+	for key in before:
+		checks[key] = before[key] == after[key]
+
+	ok = all(checks.values())
+	for name, passed in checks.items():
+		echo(f"  check {name}: {'ok' if passed else 'FAILED'}")
+	if ok:
+		frappe.db.set_single_value(SETTINGS, "branch_migration_verified_on", now_datetime())
+		echo(f"Verified. branch_migration_verified_on written ({time.monotonic() - started:.1f}s).")
+	else:
+		echo(
+			"Checks failed: not verified. Undo with: "
+			f"bench --site {frappe.local.site} branch-migrate-undo --run {run.id} --commit"
+		)
+	frappe.db.commit()
+	clear_branch_cache()
+	report["ok"] = ok
+	return report
+
+
+def _record(report, kind, expected, changed, seconds, commit):
+	report["derived"].append({"kind": kind, "expected": expected, "changed": changed, "seconds": round(seconds, 2)})
+	if expected:
+		echo(f"  {kind}: {expected} rows" + (f", changed {changed}" if commit else "") + f" ({seconds:.2f}s)")
+
+
+def _set_rows(run, table, names, cc, mirror):
+	"""cost_center = cc (and an empty location = mirror) on the named rows."""
+	expected = changed = 0
+	for i in range(0, len(names), CHUNK):
+		chunk = tuple(names[i : i + CHUNK])
+		e, c = run.change(
+			table,
+			"cost_center",
+			"%(cc)s",
+			f"FROM `{table}` t WHERE t.name IN %(names)s AND NOT (t.cost_center <=> %(cc)s)",
+			{"names": chunk, "cc": cc},
+		)
+		expected += e
+		changed += c
+		if mirror:
+			e, c = run.change(
+				table,
+				"location",
+				"%(loc)s",
+				f"FROM `{table}` t WHERE t.name IN %(names)s AND IFNULL(t.location, '') = ''",
+				{"names": chunk, "loc": mirror},
+			)
+			expected += e
+			changed += c
+	return expected, changed
+
+
+def _set_voucher_ledger(run, voucher_type, voucher_no, cc, mirror, gl_delta):
+	"""Ledger rows of one voucher that have neither a Location nor a branch."""
+	exp = chg = 0
+	params = {"vt": voucher_type, "vn": voucher_no}
+	for table in LEDGER_TABLES:
+		if not frappe.db.has_column(table[3:], "location"):
+			continue
+		from_where = (
+			f"FROM `{table}` t WHERE t.voucher_type = %(vt)s AND t.voucher_no = %(vn)s "
+			f"AND IFNULL(t.location, '') = '' AND {_unallocated('t', 't.company')}"
+		)
+		if table == "tabGL Entry":
+			_note_gl_move(gl_delta, from_where, "%(cc)s", {**params, "cc": cc})
+		names = [r[0] for r in frappe.db.sql(f"SELECT t.name {from_where}", params)]
+		if names:
+			e, c = _set_rows(run, table, names, cc, mirror)
+			exp += e
+			chg += c
+	return exp, chg
+
+
+def _warehouse_branch_map(report=None) -> dict:
+	"""{warehouse: branch cost centre}: own Warehouse.cost_center, else the one
+	branch whose linked warehouse it is (Cost Center or its mirror Location),
+	else the nearest parent's. A warehouse two branches claim is ambiguous and
+	maps to nothing (listed in report["ambiguous_warehouses"])."""
+	claims = defaultdict(set)
+	if frappe.get_meta(LOCATION).has_field("linked_warehouse"):
+		for wh, cc in frappe.db.sql(
+			"""SELECT l.linked_warehouse, m.name FROM `tabLocation` l
+			INNER JOIN `tabCost Center` m ON m.mirror_location = l.name AND m.is_group = 0 AND m.disabled = 0
+			WHERE IFNULL(l.linked_warehouse, '') != ''"""
+		):
+			claims[wh].add(cc)
+	for cc, wh in frappe.db.sql(
+		"""SELECT name, linked_warehouse FROM `tabCost Center`
+		WHERE IFNULL(linked_warehouse, '') != '' AND IFNULL(mirror_location, '') != ''
+		AND is_group = 0 AND disabled = 0"""
+	):
+		claims[wh].add(cc)
+	own_sql = "cost_center" if frappe.get_meta("Warehouse").has_field("cost_center") else "NULL"
+	rows = frappe.db.sql(f"SELECT name, parent_warehouse, {own_sql} FROM `tabWarehouse`")
+	parent = {w: p for w, p, _c in rows}
+	own = {w: c for w, _p, c in rows if c}
+	ambiguous = sorted(w for w, ccs in claims.items() if len(ccs) > 1 and w not in own)
+	if report is not None:
+		report["ambiguous_warehouses"] = ambiguous
+	for w in ambiguous:
+		echo(f"  warehouse {w} is linked to several branches; set its Cost Center to choose one")
+	direct = {w: next(iter(ccs)) for w, ccs in claims.items() if len(ccs) == 1}
+	if report is not None:
+		report["warehouse_claims"] = {w: cc for w, cc in direct.items() if w not in own}
+	out = {}
+	for w in parent:
+		cur, seen = w, set()
+		while cur and cur not in seen:
+			seen.add(cur)
+			if cur in own:
+				out[w] = own[cur]
+				break
+			if cur in direct:
+				out[w] = direct[cur]
+				break
+			if cur in ambiguous:
+				break
+			cur = parent.get(cur)
+	return out
+
+
+def _derive(run, mirrors, from_date, report, gl_delta):
+	wh_branch = _warehouse_branch_map(report)
+	date_sql = " AND p.posting_date >= %(from_date)s" if from_date else ""
+	params = {"from_date": from_date}
+
+	# Stock Entry rows from their warehouse; ledger when the entry is one branch.
+	t0 = time.monotonic()
+	rows = frappe.db.sql(
+		f"""SELECT t.name, t.parent, t.s_warehouse, t.t_warehouse FROM `tabStock Entry Detail` t
+		INNER JOIN `tabStock Entry` p ON p.name = t.parent
+		WHERE IFNULL(t.location, '') = '' AND {_unallocated('t', 'p.company')}{date_sql}""",
+		params,
+		as_dict=True,
+	)
+	voucher_branches = defaultdict(set)
+	by_branch = defaultdict(list)
+	for r in rows:
+		src, tgt = wh_branch.get(r.s_warehouse), wh_branch.get(r.t_warehouse)
+		branch = None if (src and tgt and src != tgt) else (src or tgt)
+		voucher_branches[r.parent].add(branch)
+		if branch:
+			by_branch[branch].append(r.name)
+	exp = chg = 0
+	for cc, names in by_branch.items():
+		e, c = _set_rows(run, "tabStock Entry Detail", names, cc, mirrors.get(cc))
+		exp += e
+		chg += c
+	for voucher, branches in voucher_branches.items():
+		if len(branches) == 1 and None not in branches:
+			cc = next(iter(branches))
+			e, c = _set_voucher_ledger(run, "Stock Entry", voucher, cc, mirrors.get(cc), gl_delta)
+			exp += e
+			chg += c
+	_record(report, "Stock Entry (from warehouse)", exp, chg, time.monotonic() - t0, run.commit)
+
+	# Warehouse.cost_center for warehouses exactly one branch links to, so the
+	# Cost Center mode fill hooks find them after the switch.
+	t0 = time.monotonic()
+	exp = chg = 0
+	if frappe.get_meta("Warehouse").has_field("cost_center"):
+		by_cc = defaultdict(list)
+		for wh, cc in report.get("warehouse_claims", {}).items():
+			by_cc[cc].append(wh)
+		for cc, whs in by_cc.items():
+			e, c = run.change(
+				"tabWarehouse",
+				"cost_center",
+				"%(cc)s",
+				"FROM `tabWarehouse` t WHERE t.name IN %(names)s AND IFNULL(t.cost_center, '') = ''",
+				{"names": tuple(whs), "cc": cc},
+			)
+			exp += e
+			chg += c
+	_record(report, "Warehouse cost centre (linked warehouse)", exp, chg, time.monotonic() - t0, run.commit)
+
+	# Stock Reconciliation: header and ledger, when all warehouses are one branch.
+	t0 = time.monotonic()
+	exp = chg = 0
+	for (name,) in frappe.db.sql(
+		f"""SELECT p.name FROM `tabStock Reconciliation` p
+		WHERE IFNULL(p.location, '') = '' AND {_unallocated('p', 'p.company')}{date_sql}""",
+		params,
+	):
+		whs = frappe.db.sql_list("SELECT DISTINCT warehouse FROM `tabStock Reconciliation Item` WHERE parent = %s", name)
+		branches = {wh_branch.get(w) for w in whs}
+		if len(branches) != 1 or None in branches:
+			continue
+		cc = branches.pop()
+		e, c = _set_rows(run, "tabStock Reconciliation", [name], cc, mirrors.get(cc))
+		e2, c2 = _set_voucher_ledger(run, "Stock Reconciliation", name, cc, mirrors.get(cc), gl_delta)
+		exp += e + e2
+		chg += c + c2
+	_record(report, "Stock Reconciliation (one branch)", exp, chg, time.monotonic() - t0, run.commit)
+
+	# Payment Entry: header, deductions and ledger, when references are one branch.
+	t0 = time.monotonic()
+	exp = chg = 0
+	for name, company in frappe.db.sql(
+		f"""SELECT p.name, p.company FROM `tabPayment Entry` p
+		WHERE IFNULL(p.location, '') = '' AND {_unallocated('p', 'p.company')}{date_sql}""",
+		params,
+	):
+		default = frappe.get_cached_value("Company", company, "cost_center")
+		branches = set()
+		for dt, dn in frappe.db.sql(
+			"""SELECT reference_doctype, reference_name FROM `tabPayment Entry Reference`
+			WHERE parent = %s AND reference_doctype IN
+				('Sales Invoice', 'Purchase Invoice', 'Sales Order', 'Purchase Order')""",
+			name,
+		):
+			cc = frappe.db.get_value(dt, dn, "cost_center")
+			branches.add(cc if cc and cc != default and cc in mirrors else None)
+		if len(branches) != 1 or None in branches:
+			continue
+		cc = branches.pop()
+		mirror = mirrors.get(cc)
+		e, c = _set_rows(run, "tabPayment Entry", [name], cc, mirror)
+		deductions = frappe.db.sql_list(
+			f"""SELECT t.name FROM `tabPayment Entry Deduction` t
+			WHERE t.parent = %(name)s AND IFNULL(t.location, '') = '' AND {_unallocated('t', '%(company)s')}""",
+			{"name": name, "company": company},
+		)
+		e1, c1 = _set_rows(run, "tabPayment Entry Deduction", deductions, cc, mirror) if deductions else (0, 0)
+		e2, c2 = _set_voucher_ledger(run, "Payment Entry", name, cc, mirror, gl_delta)
+		exp += e + e1 + e2
+		chg += c + c1 + c2
+	_record(report, "Payment Entry (one branch)", exp, chg, time.monotonic() - t0, run.commit)
+	if run.commit:
+		frappe.db.commit()
+
+
+def _fill_billing_branch(run, from_date, report):
+	"""billing_branch from billing_location, else (internal documents only)
+	from custom_destination when it is exactly a Location's name."""
+	for doctype in ("Delivery Note", "Sales Invoice", "Sales Order"):
+		meta = frappe.get_meta(doctype)
+		if not meta.has_field("billing_branch"):
+			continue
+		t0 = time.monotonic()
+		table = f"tab{doctype}"
+		date_col = "transaction_date" if doctype == "Sales Order" else "posting_date"
+		date_sql = f" AND t.{date_col} >= %(from_date)s" if from_date else ""
+		has_loc = meta.has_field("billing_location")
+		has_dest = meta.has_field("custom_destination")
+		internal = "IFNULL(t.is_bns_internal_customer, 0) = 1" if meta.has_field("is_bns_internal_customer") else "1 = 1"
+		params = {"from_date": from_date}
+		exp = chg = 0
+		sources = []
+		if has_loc:
+			sources.append("t.billing_location")
+		if has_dest:
+			sources.append(f"CASE WHEN {internal} THEN t.custom_destination END")
+		if sources:
+			source = f"COALESCE({', '.join(f'NULLIF({s}, {chr(39)}{chr(39)})' for s in sources)})"
+			from_where = (
+				f"FROM `{table}` t INNER JOIN `tabCost Center` m ON m.mirror_location = {source} "
+				f"AND m.company = t.company AND m.is_group = 0 AND m.disabled = 0 "
+				f"WHERE IFNULL(t.billing_branch, '') = ''{date_sql}"
+			)
+			exp, chg = run.change(table, "billing_branch", "m.name", from_where, params)
+		unmatched = (
+			frappe.db.sql_list(
+				f"""SELECT t.name FROM `{table}` t WHERE IFNULL(t.billing_branch, '') = ''
+				AND {internal} AND ({' OR '.join(f"IFNULL({s}, '') != ''" for s in sources)})
+				AND NOT EXISTS (SELECT 1 FROM `tabCost Center` m WHERE m.mirror_location = {source}
+					AND m.company = t.company AND m.is_group = 0 AND m.disabled = 0){date_sql}""",
+				params,
+			)
+			if sources
+			else []
+		)
+		_record(report, f"{doctype} billing_branch", exp, chg, time.monotonic() - t0, run.commit)
+		report["unmatched_billing"][doctype] = unmatched
+		if unmatched:
+			echo(f"  {doctype}: {len(unmatched)} internal documents left without a billing branch (no exact match)")
+	if run.commit:
+		frappe.db.commit()
+
+
+# ---------------------------------------------------------------------------
+# branch-migrate-undo
+# ---------------------------------------------------------------------------
+
+
+def undo(run_id=None, commit=False) -> dict:
+	"""Restore backed-up values whose current value is still the migrated one."""
+	if not frappe.db.table_exists(BACKUP):
+		echo("No backup table: nothing to undo.")
+		return {"restored": 0, "kept": 0}
+	if commit:
+		if get_branch_mode() == COST_CENTER:
+			frappe.throw(_("Switch Branch Dimension back to Location before undoing the migration."))
+		_require_commit_ok()
+
+	runs = (
+		[run_id]
+		if run_id
+		else frappe.db.sql_list(
+			f"SELECT run_id FROM `{BACKUP_TABLE}` WHERE restored = 0 GROUP BY run_id ORDER BY MAX(id) DESC"
+		)
+	)
+	restored = kept = 0
+	for rid in runs:
+		# Newest batch first, so a value changed twice returns to the oldest value.
+		for batch, table, field in frappe.db.sql(
+			f"""SELECT DISTINCT batch, tab, field FROM `{BACKUP_TABLE}`
+			WHERE run_id = %s AND restored = 0 ORDER BY batch DESC""",
+			rid,
+		):
+			on = "b.run_id = %(run)s AND b.batch = %(batch)s AND b.row_name = t.name AND b.restored = 0"
+			p = {"run": rid, "batch": batch}
+			ready = frappe.db.sql(
+				f"SELECT COUNT(*) FROM `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on} WHERE t.`{field}` <=> b.new_value",
+				p,
+			)[0][0]
+			total = frappe.db.sql(f"SELECT COUNT(*) FROM `{BACKUP_TABLE}` b WHERE b.run_id = %(run)s AND b.batch = %(batch)s AND b.restored = 0", p)[0][0]
+			if commit and ready:
+				frappe.db.sql(
+					f"""UPDATE `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on}
+					SET t.`{field}` = b.old_value, b.restored = 1 WHERE t.`{field}` <=> b.new_value""",
+					p,
+				)
+			restored += ready
+			kept += total - ready
+		if commit:
+			frappe.db.commit()
+		echo(f"  run {rid}: done")
+
+	if commit:
+		frappe.db.set_single_value(SETTINGS, "branch_migration_verified_on", None)
+		frappe.db.commit()
+		clear_branch_cache()
+		echo(f"Restored {restored} values; kept {kept} that changed after the migration.")
+	else:
+		echo(f"Dry run: {restored} values would be restored, {kept} kept. Add --commit to apply.")
+	return {"restored": restored, "kept": kept}
