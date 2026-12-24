@@ -209,6 +209,22 @@
  },
  {
   "default_value": null,
+  "doc_type": "Purchase Invoice",
+  "docstatus": 0,
+  "doctype": "Property Setter",
+  "doctype_or_field": "DocField",
+  "field_name": "set_posting_time",
+  "is_system_generated": 0,
+  "modified": "2026-12-24 00:00:00",
+  "module": "Business Needed Solutions",
+  "name": "Purchase Invoice-set_posting_time-default",
+  "property": "default",
+  "property_type": null,
+  "row_name": null,
+  "value": "1"
+ },
+ {
+  "default_value": null,
   "doc_type": "Sales Invoice Item",
   "docstatus": 0,
   "doctype": "Property Setter",
