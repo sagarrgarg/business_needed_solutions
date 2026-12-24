@@ -24,12 +24,16 @@ Shown on Cost Center only in Cost Center mode:
 
 ## Switching a site
 
-Do this on a copy of the site first. Every step below is a dry run unless `--commit` is given.
+Do this on a copy of the site first. Everything happens in **BNS Branch Accounting Settings >
+Branch > Branch Migration** (System Manager only), under the **Branch Migration** button group.
+Save the form before pressing a button: each run reads the saved settings, runs in the
+background (one at a time) and writes its report to *Last Migration Report*.
 
 1. **Update and migrate** the apps (BNS, Location Based Series and any of ecom_import_tool,
    webshop, excom, accounts_intelligence, pazy_integration in use). Migrate only adds fields.
 
-2. **Create the branch cost centres.** Write a CSV with one row per branch Location:
+2. **Create the branch cost centres.** Attach a CSV with one row per branch Location as
+   *Branch Map (CSV)*:
 
    ```csv
    location,company,cost_center_name,parent_cost_center,is_gstin_primary
@@ -37,58 +41,49 @@ Do this on a copy of the site first. Every step below is a dry run unless `--com
    ```
 
    Only `location` and `company` are required. Branch code, address and warehouse default to the
-   Location's. Run it as a dry run, read the plan, then commit:
-
-   ```bash
-   bench --site SITE branch-create-cost-centers --file map.csv
-   bench --site SITE branch-create-cost-centers --file map.csv --commit
-   ```
+   Location's. Press *Create Branch Cost Centers*, read the plan, then press *Commit* in the
+   report.
 
 3. **Set Warehouse > Cost Center** wherever a warehouse is linked to more than one branch. The
    migration lists such warehouses and does not guess.
 
-4. **Dry-run the migration** and read what it would change and what it would leave without a
-   branch:
+4. **Check the from-date.** Rows dated before *Migrate From Date* are never changed. Left blank,
+   it is the later of the Accounting Rewrite Cutoff and the day after the last closed period
+   (submitted Period Closing Voucher or closed Accounting Period); with neither, every row is
+   migrated. The effective date and its reason show under the field and at the top of every
+   report. A date inside a closed period is refused: a Period Closing Voucher closes Profit and
+   Loss per cost centre, so moving a closed year's rows would leave it not netting to zero per
+   cost centre. When a from-date applies, tables with no posting or transaction date (assets,
+   POS profiles, templates and the like) are left alone and listed as not migrated.
 
-   ```bash
-   bench --site SITE branch-migrate                      # optional: --from-date YYYY-MM-DD
-   ```
+5. **Dry run.** Press *Migrate: Dry Run* and read what it would change and what it would leave
+   without a branch.
 
-5. **Commit the migration** in a quiet window:
+6. **Commit.** Press *Migrate: Commit* when nobody is posting. It waits until no Repost Item
+   Valuation or Repost Payment Ledger is queued. It backs up every value it changes, never touches
+   `modified`, never posts, cancels or reposts. It checks row counts, ledger totals per cost
+   centre, the trial balance, party balances and stock balances. Only when every check passes
+   does it stamp *Branch Migration Verified On*. If someone posted while it ran, a check fails
+   and the site stays unverified: run it again in a quiet moment (it only moves what is left).
 
-   ```bash
-   bench --site SITE set-maintenance-mode on             # also: no reposts queued
-   bench --site SITE branch-migrate --commit
-   bench --site SITE set-maintenance-mode off
-   ```
-
-   It backs up every value it changes, never touches `modified`, never posts, cancels or reposts.
-   It checks row counts, ledger totals per cost centre, the trial balance, party balances and stock
-   balances. Only when every check passes does it stamp *Branch Migration Verified On*.
-
-6. **Switch.** Set Branch Dimension to *Cost Center* (System Manager only). The switch is refused
-   until every coded Location has exactly one mirror branch with the same code and the migration
-   is verified. Then set where each app finds its branch, where you use it:
+7. **Switch.** Set Branch Dimension to *Cost Center*. The switch is refused until every coded
+   Location has exactly one mirror branch with the same code and the migration is verified. Then
+   set where each app finds its branch, where you use it:
    - Webshop Settings > Branch (Cost Center)
    - Ads Settings > Bill Branch Cost Center
    - Ecommerce Mapping: Cost Center per warehouse row and Default Company Cost Center
    - BNS Branch Accounting Settings > Asset in Transit Cost Center (for asset transfers)
    - Optionally *Block Manual Journal Entries Without a Branch*
 
-7. **Watch** the *Unallocated Branch Entries* report: Profit and Loss rows on a blank or
+8. **Watch** the *Unallocated Branch Entries* report: Profit and Loss rows on a blank or
    company-default cost centre, by month, account and voucher type.
 
 ## Going back
 
 Set Branch Dimension back to *Location* (allowed at any time). To restore the old cost centres as
-well:
-
-```bash
-bench --site SITE set-maintenance-mode on
-bench --site SITE branch-migrate-undo                    # dry run; --run RUN_ID for one run
-bench --site SITE branch-migrate-undo --commit
-bench --site SITE set-maintenance-mode off
-```
+well, press *Undo Last Migration*: it shows what the last run would restore, then *Undo (Commit)*
+restores it and clears *Branch Migration Verified On*. Press it again for an earlier run. Undo and
+*Migrate: Commit* are refused while Branch Dimension is *Cost Center*.
 
 Undo restores each backed-up value that still holds the migrated value. It keeps any value
 changed by hand since, and reports how many.
