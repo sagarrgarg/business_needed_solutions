@@ -293,33 +293,28 @@
    "fieldname": "branch_migration_section",
    "fieldtype": "Section Break",
    "label": "Branch Migration",
-   "permlevel": 1,
    "description": "Moves a site from Location to Cost Center branches, from the Branch Migration buttons above (System Manager). Each run happens in the background and writes its report below. Save the form before running."
   },
   {
    "fieldname": "branch_map_file",
    "fieldtype": "Attach",
    "label": "Branch Map (CSV)",
-   "permlevel": 1,
    "description": "For Create Branch Cost Centers. Columns: location, company (required); cost_center_name, parent_cost_center, branch_code, linked_address, linked_warehouse, is_gstin_primary (optional)."
   },
   {
    "fieldname": "branch_migrate_from_date",
    "fieldtype": "Date",
    "label": "Migrate From Date",
-   "permlevel": 1,
    "description": "Rows dated earlier are not changed, and tables without a date are left alone. Blank: the later of the Accounting Rewrite Cutoff and the day after the last closed period (Period Closing Voucher or closed Accounting Period). A date inside a closed period is refused."
   },
   {
    "fieldname": "branch_migration_column_break",
-   "fieldtype": "Column Break",
-   "permlevel": 1
+   "fieldtype": "Column Break"
   },
   {
    "fieldname": "branch_migration_report",
    "fieldtype": "Code",
    "label": "Last Migration Report",
-   "permlevel": 1,
    "read_only": 1,
    "no_copy": 1
   }
@@ -327,7 +322,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-25 12:00:00.000000",
+ "modified": "2026-12-25 12:30:00.000000",
  "modified_by": "Administrator",
  "module": "BNS Branch Accounting",
  "name": "BNS Branch Accounting Settings",
@@ -354,12 +349,6 @@
   {
    "read": 1,
    "role": "Purchase User"
-  },
-  {
-   "permlevel": 1,
-   "read": 1,
-   "write": 1,
-   "role": "System Manager"
   }
  ],
  "sort_field": "modified",

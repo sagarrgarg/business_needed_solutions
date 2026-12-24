@@ -781,3 +781,35 @@ class TestSettingsApi(MigrateBase):
 	def test_create_cost_centers_needs_a_file(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "Branch Map"):
 			branch_migrate.start("create_cost_centers")
+
+
+class TestMigrationSectionVisible(BranchTestBase):
+	"""A site that customised this doctype's permissions keeps only its own rules
+	(Custom DocPerm replaces the doctype's). The migration section must still show
+	to a System Manager there."""
+
+	FIELDS = ("branch_map_file", "branch_migrate_from_date", "branch_migration_report")
+
+	def tearDown(self):
+		super().tearDown()
+		frappe.clear_cache(doctype=branch.SETTINGS)
+
+	def test_section_visible_with_customised_permissions(self):
+		frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"parent": branch.SETTINGS,
+				"parenttype": "DocType",
+				"parentfield": "permissions",
+				"role": "System Manager",
+				"permlevel": 0,
+				"read": 1,
+				"write": 1,
+			}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(doctype=branch.SETTINGS)
+		meta = frappe.get_meta(branch.SETTINGS)
+		self.assertTrue(any(p.doctype == "Custom DocPerm" for p in meta.permissions))
+		levels = {p.permlevel for p in meta.permissions if p.role == "System Manager" and p.read}
+		for fieldname in self.FIELDS:
+			self.assertIn(meta.get_field(fieldname).permlevel, levels, fieldname)
