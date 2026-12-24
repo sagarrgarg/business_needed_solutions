@@ -638,6 +638,23 @@ class TestSettingsApi(MigrateBase):
 		self.assertEqual(before, self._state())
 		self.assertIn("Restored", self._report())
 
+	def test_undo_moves_past_a_run_with_hand_edited_rows(self):
+		older = branch_migrate.migrate(from_date="2026-01-01", commit=True)["run_id"]
+		newer = branch_migrate.migrate(commit=True)["run_id"]  # picks up the 2025 rows
+		doctype, name = self.rows["old_rows"][0]
+		frappe.db.set_value(doctype, name, "cost_center", self.cc_a, update_modified=False)
+		self.assertEqual(branch_migrate.last_run_id(), newer)
+		result = branch_migrate.start("undo", commit=1)
+		self.assertEqual(result["runs"], [newer])
+		self.assertEqual(result["kept"], 1)
+		self.assertIn("kept 1", self._report())
+		self.assertEqual(frappe.db.get_value(doctype, name, "cost_center"), self.cc_a)
+		# The kept row no longer holds the newer run open.
+		self.assertEqual(branch_migrate.last_run_id(), older)
+		branch_migrate.start("undo", commit=1)
+		self.assertEqual(self._val("je_gl", "cost_center"), self.default_cc)
+		self.assertIsNone(branch_migrate.last_run_id())
+
 	def test_create_cost_centers_from_attached_csv(self):
 		loc = "BNS Branch Test Loc Csv"
 		ensure_location(loc, "BTC", None, None)

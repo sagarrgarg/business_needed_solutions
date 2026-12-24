@@ -65,6 +65,9 @@ from business_needed_solutions.bns_branch_accounting.branch import (
 )
 
 BACKUP = "BNS Branch Migration Backup"
+# Backup row state (column `restored`): 0 still migrated, 1 restored by undo,
+# 2 kept by undo because the value changed after the migration.
+RESTORED, KEPT = 1, 2
 BACKUP_TABLE = f"tab{BACKUP}"
 # Tables with location + cost_center that must not be rewritten.
 EXCLUDED_TABLES = {"tabBudget", BACKUP_TABLE}
@@ -941,7 +944,15 @@ def undo(run_id=None, commit=False) -> dict:
 			if commit and ready:
 				frappe.db.sql(
 					f"""UPDATE `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on}
-					SET t.`{field}` = b.old_value, b.restored = 1 WHERE t.`{field}` <=> b.new_value""",
+					SET t.`{field}` = b.old_value, b.restored = {RESTORED} WHERE t.`{field}` <=> b.new_value""",
+					p,
+				)
+			if commit and total > ready:
+				# Changed since the migration: kept as it is, and done with, so
+				# the next Undo Last Migration moves on to the older run.
+				frappe.db.sql(
+					f"""UPDATE `{BACKUP_TABLE}` b SET b.restored = {KEPT}
+					WHERE b.run_id = %(run)s AND b.batch = %(batch)s AND b.restored = 0""",
 					p,
 				)
 			restored += ready
