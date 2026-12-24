@@ -334,6 +334,30 @@ class TestMigrate(MigrateBase):
 		self.assertFalse(branch.get_migration_verified_on())
 
 
+class TestVerifiedStamp(MigrateBase):
+	"""A commit run clears the old stamp first; only a passing run sets it again."""
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.set_single_value(branch.SETTINGS, "branch_migration_verified_on", "2026-01-01 10:00:00")
+
+	def test_failed_checks_clear_an_old_stamp(self):
+		with patch.object(branch_migrate, "_balances", side_effect=[{"trial balance": 1}, {"trial balance": 2}]):
+			report = branch_migrate.migrate(commit=True)
+		self.assertFalse(report["ok"])
+		self.assertFalse(branch.get_migration_verified_on())
+
+	def test_crashed_run_clears_an_old_stamp(self):
+		with patch.object(branch_migrate, "_derive", side_effect=RuntimeError("stopped")):
+			with self.assertRaises(RuntimeError):
+				branch_migrate.migrate(commit=True)
+		self.assertFalse(branch.get_migration_verified_on())
+
+	def test_dry_run_keeps_the_stamp(self):
+		branch_migrate.migrate()
+		self.assertTrue(branch.get_migration_verified_on())
+
+
 class TestFromDate(MigrateBase):
 	"""The from-date defaults to the cutoffs and never reaches into closed periods."""
 

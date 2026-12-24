@@ -516,6 +516,12 @@ def migrate(from_date=None, commit=False) -> dict:
 		if get_branch_mode() == COST_CENTER:
 			frappe.throw(_("Branch Dimension is Cost Center: migrate only while it is Location."))
 		_require_commit_ok()
+		# An old stamp must not outlive a run that fails or stops: clear it and
+		# commit before the first data change; it is set again only when every
+		# check passes.
+		frappe.db.set_single_value(SETTINGS, "branch_migration_verified_on", None)
+		frappe.db.commit()
+		clear_branch_cache()
 		ensure_backup_table()
 
 	run = Run(commit)
