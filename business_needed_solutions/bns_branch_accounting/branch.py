@@ -138,7 +138,14 @@ def set_branch(doc, value, overwrite: bool = False, tables: tuple[str, ...] | No
 		meta = target.meta
 		if meta.has_field(field) and (overwrite or _is_empty(target.get(field), company, field)):
 			target.set(field, value)
-		if mirror and meta.has_field("location") and (overwrite or not target.get("location")):
+		# The mirror only goes where this branch is the row's branch: a row that
+		# keeps another branch must not get this branch's Location.
+		if (
+			mirror
+			and meta.has_field("location")
+			and target.get(field) == value
+			and (overwrite or not target.get("location"))
+		):
 			target.set("location", mirror)
 
 	_apply(doc)

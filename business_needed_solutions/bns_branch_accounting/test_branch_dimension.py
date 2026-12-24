@@ -156,6 +156,15 @@ class TestSetBranch(BranchTestBase):
 		branch.set_branch(doc, self.cc_a)
 		self.assertEqual(doc.cost_center, self.cc_b)
 
+	def test_row_keeping_another_branch_gets_no_mirror(self):
+		set_mode("Cost Center")
+		doc = self._si(cost_center=self.default_cc)
+		doc.items[0].cost_center = self.cc_b
+		branch.set_branch(doc, self.cc_a)
+		self.assertEqual(doc.location, LOC_A)
+		self.assertEqual(doc.items[0].cost_center, self.cc_b)
+		self.assertFalse(doc.items[0].get("location"))
+
 	def test_is_unallocated(self):
 		self.assertTrue(branch.is_unallocated(None, COMPANY))
 		self.assertTrue(branch.is_unallocated(self.default_cc, COMPANY))
