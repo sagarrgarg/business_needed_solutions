@@ -41,7 +41,8 @@ migrate
    balances; only then writes branch_migration_verified_on.
 
 undo restores every backed-up value whose current value is still
-the migrated one (newest run first) and clears branch_migration_verified_on.
+the migrated one (newest run first), leaves rows dated inside a closed period
+(listed), and clears branch_migration_verified_on.
 """
 
 from __future__ import annotations
@@ -66,8 +67,9 @@ from business_needed_solutions.bns_branch_accounting.branch import (
 
 BACKUP = "BNS Branch Migration Backup"
 # Backup row state (column `restored`): 0 still migrated, 1 restored by undo,
-# 2 kept by undo because the value changed after the migration.
-RESTORED, KEPT = 1, 2
+# 2 kept by undo because the value changed after the migration, 3 left by undo
+# because the row is dated inside a closed period.
+RESTORED, KEPT, CLOSED = 1, 2, 3
 BACKUP_TABLE = f"tab{BACKUP}"
 # Tables with location + cost_center that must not be rewritten.
 EXCLUDED_TABLES = {"tabBudget", BACKUP_TABLE}
@@ -974,11 +976,63 @@ def _fill_billing_branch(run, dates, report):
 # ---------------------------------------------------------------------------
 
 
+def _undo_scopes(table, field_rows_sql, params, cols) -> list[dict]:
+	"""How to find each backed-up row's company and date, as migrate does:
+	from the row itself, or from its parent document (one scope per parent
+	doctype). A scope without company or date can never be in a closed period."""
+	c = cols.get(table, set())
+	if "company" in c:
+		date_col = _date_column(c)
+		return [{"join": "", "where": "", "params": {}, "company": "t.company", "date": f"t.{date_col}" if date_col else None}]
+	if "parenttype" not in c:
+		return [{"join": "", "where": "", "params": {}, "company": None, "date": None}]
+	scopes = []
+	for (ptype,) in frappe.db.sql(f"SELECT DISTINCT t.parenttype {field_rows_sql}", params):
+		pcols = cols.get(f"tab{ptype}", set())
+		pdate = _date_column(pcols)
+		if "company" not in pcols or not pdate:
+			scopes.append(
+				{"join": "", "where": " AND t.parenttype <=> %(ptype)s", "params": {"ptype": ptype}, "company": None, "date": None}
+			)
+			continue
+		scopes.append(
+			{
+				"join": f"INNER JOIN `tab{ptype}` p ON p.name = t.parent",
+				"where": " AND t.parenttype = %(ptype)s",
+				"params": {"ptype": ptype},
+				"company": "p.company",
+				"date": f"p.{pdate}",
+			}
+		)
+	return scopes
+
+
+def _closed_sql(scope, floors) -> tuple[str, dict]:
+	"""(SQL condition, params): the row is dated before its company's first open day."""
+	if not scope["company"] or not scope["date"] or not floors:
+		return "0 = 1", {}
+	params, whens = {}, []
+	for i, (company, floor) in enumerate(sorted(floors.items())):
+		params[f"cf_c{i}"], params[f"cf_d{i}"] = company, floor.date
+		whens.append(f"WHEN %(cf_c{i})s THEN %(cf_d{i})s")
+	return (
+		f"({scope['date']} IS NOT NULL AND {scope['date']} < (CASE {scope['company']} {' '.join(whens)}"
+		" ELSE '0001-01-01' END))",
+		params,
+	)
+
+
 def undo(run_id=None, commit=False) -> dict:
-	"""Restore backed-up values whose current value is still the migrated one."""
+	"""Restore backed-up values whose current value is still the migrated one.
+
+	Rows dated before their company's last closed period (Period Closing
+	Voucher or closed Accounting Period, see closing_floors) stay as migrated
+	and are listed: a closed year must not change. A committed undo marks them
+	CLOSED and rows changed since the migration KEPT, so the run is done.
+	"""
 	if not frappe.db.table_exists(BACKUP):
 		echo("No backup table: nothing to undo.")
-		return {"restored": 0, "kept": 0}
+		return {"restored": 0, "kept": 0, "closed": {}, "runs": []}
 	if commit:
 		if get_branch_mode() == COST_CENTER:
 			frappe.throw(_("Switch Branch Dimension back to Location before undoing the migration."))
@@ -991,7 +1045,10 @@ def undo(run_id=None, commit=False) -> dict:
 			f"SELECT run_id FROM `{BACKUP_TABLE}` WHERE restored = 0 GROUP BY run_id ORDER BY MAX(id) DESC"
 		)
 	)
+	floors = closing_floors(frappe.db.sql_list("SELECT name FROM `tabCompany`"))
+	cols = _columns_by_table()
 	restored = kept = 0
+	closed = defaultdict(int)
 	for n, rid in enumerate(runs):
 		_progress(n, len(runs), rid)
 		# Newest batch first, so a value changed twice returns to the oldest value.
@@ -1002,18 +1059,25 @@ def undo(run_id=None, commit=False) -> dict:
 		):
 			on = "b.run_id = %(run)s AND b.batch = %(batch)s AND b.row_name = t.name AND b.restored = 0"
 			p = {"run": rid, "batch": batch}
-			ready = frappe.db.sql(
-				f"SELECT COUNT(*) FROM `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on} WHERE t.`{field}` <=> b.new_value",
+			total = frappe.db.sql(
+				f"SELECT COUNT(*) FROM `{BACKUP_TABLE}` b WHERE b.run_id = %(run)s AND b.batch = %(batch)s AND b.restored = 0",
 				p,
 			)[0][0]
-			total = frappe.db.sql(f"SELECT COUNT(*) FROM `{BACKUP_TABLE}` b WHERE b.run_id = %(run)s AND b.batch = %(batch)s AND b.restored = 0", p)[0][0]
-			if commit and ready:
-				frappe.db.sql(
-					f"""UPDATE `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on}
-					SET t.`{field}` = b.old_value, b.restored = {RESTORED} WHERE t.`{field}` <=> b.new_value""",
-					p,
-				)
-			if commit and total > ready:
+			batch_ready = batch_closed = 0
+			for scope in _undo_scopes(table, f"FROM `{table}` t INNER JOIN `{BACKUP_TABLE}` b ON {on}", p, cols):
+				cond, cp = _closed_sql(scope, floors)
+				sp = {**p, **scope["params"], **cp}
+				base = f"`{table}` t {scope['join']} INNER JOIN `{BACKUP_TABLE}` b ON {on}"
+				n_closed = frappe.db.sql(f"SELECT COUNT(*) FROM {base} WHERE ({cond}){scope['where']}", sp)[0][0]
+				match = f"NOT ({cond}){scope['where']} AND t.`{field}` <=> b.new_value"
+				ready = frappe.db.sql(f"SELECT COUNT(*) FROM {base} WHERE {match}", sp)[0][0]
+				if commit and ready:
+					frappe.db.sql(f"UPDATE {base} SET t.`{field}` = b.old_value, b.restored = {RESTORED} WHERE {match}", sp)
+				if commit and n_closed:
+					frappe.db.sql(f"UPDATE {base} SET b.restored = {CLOSED} WHERE ({cond}){scope['where']}", sp)
+				batch_ready += ready
+				batch_closed += n_closed
+			if commit and total > batch_ready + batch_closed:
 				# Changed since the migration: kept as it is, and done with, so
 				# the next Undo Last Migration moves on to the older run.
 				frappe.db.sql(
@@ -1021,12 +1085,15 @@ def undo(run_id=None, commit=False) -> dict:
 					WHERE b.run_id = %(run)s AND b.batch = %(batch)s AND b.restored = 0""",
 					p,
 				)
-			restored += ready
-			kept += total - ready
+			restored += batch_ready
+			kept += total - batch_ready - batch_closed
+			if batch_closed:
+				closed[table] += batch_closed
 		if commit:
 			frappe.db.commit()
 		echo(f"  run {rid}: done")
 
+	closed = dict(closed)
 	if commit:
 		frappe.db.set_single_value(SETTINGS, "branch_migration_verified_on", None)
 		frappe.db.commit()
@@ -1034,7 +1101,10 @@ def undo(run_id=None, commit=False) -> dict:
 		echo(f"Restored {restored} values; kept {kept} that changed after the migration.")
 	else:
 		echo(f"Dry run: {restored} values would be restored, {kept} kept.")
-	return {"restored": restored, "kept": kept, "runs": runs}
+	for table, count in closed.items():
+		echo(f"  left as migrated (closed period): {table}: {count}")
+	floor_info = {c: (f.date, f.reason) for c, f in floors.items()} if closed else {}
+	return {"restored": restored, "kept": kept, "closed": closed, "floors": floor_info, "runs": runs}
 
 
 # ---------------------------------------------------------------------------
@@ -1226,6 +1296,13 @@ def format_report(operation, commit, result, started=None, user=None) -> str:
 			add(_("Branch Migration Verified On cleared."))
 		else:
 			add(_("Dry run: {0} values would be restored, {1} kept.").format(result["restored"], result["kept"]))
+		if result.get("closed"):
+			add("")
+			add(_("Left as migrated, dated inside a closed period (a closed year must not change):"))
+			for table, count in result["closed"].items():
+				add(f"  {table}: {count}")
+			for company, (date, reason) in (result.get("floors") or {}).items():
+				add("  " + _("{0}: open from {1} ({2})").format(company, date, reason))
 		return "\n".join(lines)
 
 	# migrate

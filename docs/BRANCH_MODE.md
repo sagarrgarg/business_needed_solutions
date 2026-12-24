@@ -86,7 +86,9 @@ restores it and clears *Branch Migration Verified On*. Press it again for an ear
 *Migrate: Commit* are refused while Branch Dimension is *Cost Center*.
 
 Undo restores each backed-up value that still holds the migrated value. It keeps any value
-changed by hand since, and reports how many.
+changed by hand since, and reports how many. Rows dated inside a period closed after the
+migration (Period Closing Voucher or closed Accounting Period of their company) stay as they
+are and are listed.
 
 ## Rows the migration cannot place
 

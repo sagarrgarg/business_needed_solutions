@@ -737,6 +737,27 @@ class TestSettingsApi(MigrateBase):
 		self.assertEqual(self._val("je_gl", "cost_center"), self.default_cc)
 		self.assertIsNone(branch_migrate.last_run_id())
 
+	def test_undo_leaves_rows_inside_a_closed_period(self):
+		branch_migrate.migrate(commit=True)
+		# The year 2025 is closed after the migration.
+		pcv = frappe.get_doc(
+			{"doctype": "Period Closing Voucher", "company": COMPANY, "period_end_date": "2025-12-31"}
+		)
+		pcv.docstatus = 1
+		_raw_insert(pcv)
+		dry = branch_migrate.start("undo")
+		self.assertEqual(self._val("old_gl", "cost_center"), self.cc_b)
+		self.assertGreaterEqual(dry["closed"].get("tabGL Entry", 0), 1)
+		self.assertGreaterEqual(dry["closed"].get("tabJournal Entry Account", 0), 1)
+		self.assertIn("closed period", self._report())
+		result = branch_migrate.start("undo", commit=1)
+		self.assertEqual(result["closed"], dry["closed"])
+		self.assertEqual(self._val("old_gl", "cost_center"), self.cc_b)  # 2025: closed, left
+		self.assertEqual(self._val("old_rows", "cost_center"), self.cc_b)  # date from its parent
+		self.assertEqual(self._val("je_gl", "cost_center"), self.default_cc)  # 2026: open, restored
+		self.assertIn(COMPANY, self._report())
+		self.assertIsNone(branch_migrate.last_run_id())
+
 	def test_create_cost_centers_from_attached_csv(self):
 		loc = "BNS Branch Test Loc Csv"
 		ensure_location(loc, "BTC", None, None)
