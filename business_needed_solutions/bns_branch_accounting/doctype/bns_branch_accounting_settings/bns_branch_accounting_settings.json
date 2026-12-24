@@ -34,7 +34,14 @@
   "auto_fix_lookback_days",
   "tab_reposting",
   "prioritize_repost_item_valuation",
-  "sync_bins_with_ledger"
+  "sync_bins_with_ledger",
+  "tab_branch",
+  "branch_section",
+  "branch_dimension",
+  "asset_in_transit_cost_center",
+  "branch_column_break",
+  "block_unallocated_manual_je",
+  "branch_migration_verified_on"
  ],
  "fields": [
   {
@@ -232,12 +239,56 @@
    "fieldname": "sync_bins_with_ledger",
    "fieldtype": "Check",
    "label": "Keep Bins equal to the Stock Ledger (hourly, daily, after migrate)"
+  },
+  {
+   "fieldname": "tab_branch",
+   "fieldtype": "Tab Break",
+   "label": "Branch"
+  },
+  {
+   "description": "Which accounting dimension is the branch on this site. Change it once, after running the branch migration commands. Location is today's behaviour.",
+   "fieldname": "branch_section",
+   "fieldtype": "Section Break",
+   "label": "Branch Dimension"
+  },
+  {
+   "default": "Location",
+   "fieldname": "branch_dimension",
+   "fieldtype": "Select",
+   "label": "Branch Dimension",
+   "options": "Location\nCost Center"
+  },
+  {
+   "description": "Cost Center mode: a dispatched fixed asset sits here until the receiving branch receives it.",
+   "fieldname": "asset_in_transit_cost_center",
+   "fieldtype": "Link",
+   "label": "Asset in Transit Cost Center",
+   "options": "Cost Center"
+  },
+  {
+   "fieldname": "branch_column_break",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "description": "Cost Center mode: refuse a Journal Entry made by hand whose Profit and Loss rows have no branch (blank or the company default cost centre). Entries made by the system are never blocked.",
+   "fieldname": "block_unallocated_manual_je",
+   "fieldtype": "Check",
+   "label": "Block Manual Journal Entries Without a Branch"
+  },
+  {
+   "description": "Written only by bench branch-migrate --commit when every check passes.",
+   "fieldname": "branch_migration_verified_on",
+   "fieldtype": "Datetime",
+   "label": "Branch Migration Verified On",
+   "no_copy": 1,
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-16 18:00:00.000000",
+ "modified": "2026-12-24 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "BNS Branch Accounting",
  "name": "BNS Branch Accounting Settings",

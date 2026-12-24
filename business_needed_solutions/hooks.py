@@ -212,7 +212,13 @@ override_doctype_class = {
 # 	}
 # }
 
+# Branch mode (Location / Cost Center) for desk forms.
+extend_bootinfo = "business_needed_solutions.bns_branch_accounting.branch.boot_session"
+
 doc_events = {
+    "Cost Center": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch.validate_cost_center_branch",
+    },
     "Address": {
         "before_save": "business_needed_solutions.business_needed_solutions.overrides.address_preferred_flags.enforce_suppress_preferred_address",
         # MSME Registration Detail rows (when MSME Settings > MSME Detail Source is Address)
