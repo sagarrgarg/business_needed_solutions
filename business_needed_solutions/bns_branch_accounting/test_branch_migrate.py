@@ -433,13 +433,39 @@ class TestFromDate(MigrateBase):
 
 
 class TestPreconditions(MigrateBase):
-	def test_commit_needs_maintenance_mode(self):
+	def _no_reposts(self):
+		frappe.db.sql(
+			"""UPDATE `tabRepost Item Valuation` SET status = 'Completed'
+			WHERE status IN ('Queued', 'In Progress')"""
+		)
+		frappe.db.sql("UPDATE `tabRepost Payment Ledger` SET repost_status = 'Completed' WHERE repost_status = 'Queued'")
+
+	def test_maintenance_mode_not_needed(self):
+		# The desk cannot run anything while maintenance mode is on.
 		self.preconditions.stop()
+		self._no_reposts()
 		with patch.dict(frappe.conf, {"maintenance_mode": 0}):
-			with self.assertRaisesRegex(frappe.ValidationError, "Maintenance mode"):
-				branch_migrate.migrate(commit=True)
-			with self.assertRaisesRegex(frappe.ValidationError, "Maintenance mode"):
-				branch_migrate.undo(commit=True)
+			self.assertEqual(branch_migrate.commit_preconditions(), [])
+			self.assertTrue(branch_migrate.migrate(commit=True)["ok"])
+
+	def test_commit_refused_while_reposts_queued(self):
+		self.preconditions.stop()
+		self._no_reposts()
+		riv = frappe.get_doc({"doctype": "Repost Item Valuation", "company": COMPANY, "status": "Queued"})
+		riv.docstatus = 1
+		_raw_insert(riv)
+		branch_migrate.migrate()  # a dry run is fine
+		with self.assertRaisesRegex(frappe.ValidationError, "Repost Item Valuation"):
+			branch_migrate.migrate(commit=True)
+		with self.assertRaisesRegex(frappe.ValidationError, "Repost Item Valuation"):
+			branch_migrate.undo(commit=True)
+
+	def test_migrate_commit_refused_in_cost_center_mode(self):
+		frappe.db.set_single_value(branch.SETTINGS, "branch_dimension", "Cost Center")
+		branch.clear_branch_cache()
+		branch_migrate.migrate()  # a dry run is fine
+		with self.assertRaises(frappe.ValidationError):
+			branch_migrate.migrate(commit=True)
 
 	def test_not_ready_refused(self):
 		with patch.object(branch_migrate, "get_switch_problems", lambda **k: ["Location X needs a branch"]):

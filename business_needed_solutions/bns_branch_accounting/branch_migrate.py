@@ -7,8 +7,8 @@ Three bench commands call this module; nothing runs it automatically:
     bench --site X branch-migrate [--from-date YYYY-MM-DD] [--commit]
     bench --site X branch-migrate-undo [--run RUN_ID] [--commit]
 
-Without --commit they only report what would change. With --commit the site
-must be in maintenance mode and the repost queues must be empty.
+Without --commit they only report what would change. With --commit the repost
+queues must be empty and the branch dimension must still be Location.
 
 branch-migrate
 1. reads Location -> Cost Center from Cost Center.mirror_location;
@@ -84,11 +84,13 @@ def echo(msg=""):
 
 
 def commit_preconditions() -> list[str]:
+	"""Reasons a commit run must wait (empty = go).
+
+	Maintenance mode is not asked for: the desk runs these, and Frappe puts
+	every request in read-only mode while it is on. Postings made during a run
+	are caught by the checks, which then refuse to mark the site verified.
+	"""
 	problems = []
-	if not cint(frappe.conf.get("maintenance_mode")):
-		problems.append(
-			_("Maintenance mode is off. Run: bench --site {0} set-maintenance-mode on").format(frappe.local.site)
-		)
 	queued = frappe.db.count("Repost Item Valuation", {"docstatus": 1, "status": ("in", ("Queued", "In Progress"))})
 	if queued:
 		problems.append(_("{0} Repost Item Valuation entries are queued or running.").format(queued))
@@ -507,6 +509,8 @@ def migrate(from_date=None, commit=False) -> dict:
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Branch Cost Centers are not ready"))
 	if commit:
+		if get_branch_mode() == COST_CENTER:
+			frappe.throw(_("Branch Dimension is Cost Center: migrate only while it is Location."))
 		_require_commit_ok()
 		ensure_backup_table()
 
