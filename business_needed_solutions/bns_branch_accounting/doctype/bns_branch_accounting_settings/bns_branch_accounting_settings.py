@@ -24,8 +24,8 @@ class BNSBranchAccountingSettings(Document):
 		"""Switching the branch dimension is a one-off, System Manager decision.
 
 		Cost Center is refused until every coded Location has exactly one
-		enabled leaf Cost Center mirroring it and `bench branch-migrate --commit`
-		has verified the site. Going back to Location is allowed, with a warning.
+		enabled leaf Cost Center mirroring it and Migrate: Commit (Branch
+		Migration section) has verified the site. Going back to Location is allowed, with a warning.
 		"""
 		from business_needed_solutions.bns_branch_accounting.branch import (
 			COST_CENTER,

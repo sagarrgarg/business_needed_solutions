@@ -326,7 +326,7 @@ def get_switch_problems(check_verified: bool = True) -> list[str]:
 				)
 
 	if check_verified and not get_migration_verified_on():
-		problems.append(_("Run bench branch-migrate --commit first; it has not verified this site yet."))
+		problems.append(_("Run Migrate: Commit in BNS Branch Accounting Settings > Branch first; it has not verified this site yet."))
 	return problems
 
 
