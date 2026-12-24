@@ -21,6 +21,8 @@ from frappe.utils import flt
 from business_needed_solutions.bns_branch_accounting import branch, branch_assets
 from business_needed_solutions.bns_branch_accounting.test_branch_dimension import (
 	ABBR,
+	ADDR_A,
+	ADDR_B,
 	COMPANY,
 	LOC_A,
 	LOC_B,
@@ -40,6 +42,12 @@ FREIGHT = f"Freight and Forwarding Charges - {ABBR}"
 TRANSIT_CC_NAME = "BNS Branch Test Asset Transit"
 INTERNAL_CUSTOMER = "_Test BNS Branch Internal Customer"
 INTERNAL_SUPPLIER = "_Test BNS Branch Internal Supplier"
+IGST_ROW = {
+	"charge_type": "On Net Total",
+	"account_head": f"Output Tax IGST - {ABBR}",
+	"description": "IGST",
+	"rate": 18,
+}
 
 SALES = ("Sales Invoice", "Sales Order", "Delivery Note")
 
@@ -71,6 +79,7 @@ def ensure_stock(warehouse, qty=50):
 
 
 def make_doc(doctype, cost_center=None, warehouse=WH_A, location=None, save=True, taxes=True, **extra):
+	# taxes: True = a freight row, False = none, a list = those rows.
 	"""A minimal document of `doctype` on a branch cost centre (or a Location)."""
 	item = {"item_code": ITEM, "qty": 1, "rate": 100, "conversion_factor": 1}
 	doc = {"doctype": doctype, "company": COMPANY, "currency": "INR"}
@@ -98,7 +107,9 @@ def make_doc(doctype, cost_center=None, warehouse=WH_A, location=None, save=True
 	if doctype == "Purchase Receipt":
 		item["received_qty"] = 1
 	doc["items"] = [item]
-	if taxes:
+	if isinstance(taxes, list):
+		doc["taxes"] = taxes
+	elif taxes:
 		doc["taxes"] = [
 			{
 				"charge_type": "Actual",
@@ -232,6 +243,135 @@ class TestDocumentLedger(LedgerBase):
 				self.assertDocOnBranch(d, self.cc_b, LOC_B)
 				d.submit()
 				self.assertDocOnBranch(frappe.get_doc(doctype, d.name), self.cc_b, LOC_B)
+
+
+# Phase 2 (GL rewrite) on, so the BNS rewrite path is what posts the rows.
+INTERNAL_SETTINGS = {
+	"internal_transfer_cutoff_fy": "_Test Fiscal Year 2026",
+	"accounting_rewrite_cutoff_fy": "_Test Fiscal Year 2026",
+	"stock_in_transit_account": f"Earnest Money - {ABBR}",
+	"internal_sales_transfer_account": f"Service - {ABBR}",
+	"internal_purchase_transfer_account": f"Miscellaneous Expenses - {ABBR}",
+	"internal_branch_debtor_account": f"Debtors - {ABBR}",
+	"internal_branch_creditor_account": f"Creditors - {ABBR}",
+	"allow_different_gstin_dn_to_pr": 1,
+}
+
+
+class TestInternalTransferLedger(LedgerBase):
+	def setUp(self):
+		super().setUp()
+		for field, value in INTERNAL_SETTINGS.items():
+			frappe.db.set_single_value(branch.SETTINGS, field, value)
+		if not frappe.db.exists("Customer", INTERNAL_CUSTOMER):
+			frappe.get_doc(
+				{
+					"doctype": "Customer",
+					"customer_name": INTERNAL_CUSTOMER,
+					"customer_group": frappe.db.get_value("Customer Group", {"is_group": 0}),
+					"territory": frappe.db.get_value("Territory", {"is_group": 0}),
+					"gst_category": "Unregistered",
+					"is_bns_internal_customer": 1,
+					"bns_represents_company": COMPANY,
+				}
+			).insert(ignore_permissions=True)
+		if not frappe.db.exists("Supplier", INTERNAL_SUPPLIER):
+			frappe.get_doc(
+				{
+					"doctype": "Supplier",
+					"supplier_name": INTERNAL_SUPPLIER,
+					"supplier_group": frappe.db.get_value("Supplier Group", {"is_group": 0}),
+					"gst_category": "Unregistered",
+					"is_bns_internal_supplier": 1,
+					"bns_represents_company": COMPANY,
+				}
+			).insert(ignore_permissions=True)
+		# Each branch address belongs to the internal parties, as on a live site.
+		for address in (ADDR_A, ADDR_B):
+			addr = frappe.get_doc("Address", address)
+			for link_doctype, link_name in (("Customer", INTERNAL_CUSTOMER), ("Supplier", INTERNAL_SUPPLIER)):
+				if not addr.has_link(link_doctype, link_name):
+					addr.append("links", {"link_doctype": link_doctype, "link_name": link_name})
+			addr.save(ignore_permissions=True)
+
+	def _sender(self, doctype, **extra):
+		return make_doc(
+			doctype,
+			cost_center=self.cc_a,
+			warehouse=WH_A,
+			taxes=extra.pop("taxes", False),
+			customer=INTERNAL_CUSTOMER,
+			is_bns_internal_customer=1,  # the form fetches it from the customer
+			billing_branch=self.cc_b,
+			customer_address=ADDR_B,  # the form sets it from the billing branch
+			**extra,
+		)
+
+	def _receive(self, target, **extra):
+		target.cost_center = self.cc_b
+		target.posting_date = POSTING_DATE
+		target.set_posting_time = 1
+		# The mapper copies the selling price list; the test price lists are one-sided.
+		target.buying_price_list = "Standard Buying"
+		for row in target.items:
+			row.warehouse = WH_B
+		target.update(extra)
+		target.insert(ignore_permissions=True)
+		target.submit()
+		return target
+
+	def assertRewritten(self, doc, account):
+		self.assertIn(account, {r.account for r in gl_rows(doc)}, f"BNS rewrite did not run on {doc.name}")
+
+	def assertPairOnBranches(self, sender, receiver):
+		"""Sender rows on the sender branch, receiver rows on the receiver branch,
+		before and after cancelling (receiver first, as BNS requires)."""
+		self.assertLedgerOnBranch(sender, self.cc_a, LOC_A)
+		self.assertLedgerOnBranch(receiver, self.cc_b, LOC_B)
+		receiver.reload()
+		receiver.cancel()
+		sender.reload()
+		sender.cancel()
+		self.assertRowsOnBranch(gl_rows(sender), self.cc_a, LOC_A, f"cancelled {sender.name}")
+		self.assertRowsOnBranch(gl_rows(receiver), self.cc_b, LOC_B, f"cancelled {receiver.name}")
+		self.assertFalse(gl_rows(sender, is_cancelled=0) + gl_rows(receiver, is_cancelled=0))
+
+	def test_dn_to_pr(self):
+		from business_needed_solutions.bns_branch_accounting.utils import make_bns_internal_purchase_receipt
+
+		# The branches have different GSTINs: the DN carries the per-document
+		# opt-in that routes it as a DN->PR transfer.
+		dn = self._sender("Delivery Note", bns_allow_diff_gstin_dn_pr=1)
+		dn.submit()
+		pr = make_bns_internal_purchase_receipt(dn.name)
+		# Like its DN, the transfer is untaxed: drop the default purchase template.
+		pr.taxes_and_charges = None
+		pr.set("taxes", [])
+		pr = self._receive(pr)
+		self.assertRewritten(dn, INTERNAL_SETTINGS["stock_in_transit_account"])
+		self.assertRewritten(pr, INTERNAL_SETTINGS["stock_in_transit_account"])
+		self.assertPairOnBranches(dn, pr)
+
+	def test_si_to_pi(self):
+		from business_needed_solutions.bns_branch_accounting.utils import make_bns_internal_purchase_invoice
+
+		si = self._sender("Sales Invoice", taxes=[IGST_ROW])
+		si.submit()
+		pi = self._receive(make_bns_internal_purchase_invoice(si.name), bill_date=POSTING_DATE)
+		self.assertRewritten(si, INTERNAL_SETTINGS["internal_sales_transfer_account"])
+		self.assertRewritten(pi, INTERNAL_SETTINGS["internal_purchase_transfer_account"])
+		self.assertPairOnBranches(si, pi)
+
+	def test_si_to_pr(self):
+		from business_needed_solutions.bns_branch_accounting.utils import (
+			make_bns_internal_purchase_receipt_from_si,
+		)
+
+		si = self._sender("Sales Invoice", taxes=[IGST_ROW], update_stock=1)
+		si.submit()
+		pr = self._receive(make_bns_internal_purchase_receipt_from_si(si.name))
+		self.assertRewritten(pr, INTERNAL_SETTINGS["stock_in_transit_account"])
+		self.assertPairOnBranches(si, pr)
 
 
 # ---------------------------------------------------------------------------
