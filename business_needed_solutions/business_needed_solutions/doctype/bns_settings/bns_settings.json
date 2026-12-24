@@ -14,6 +14,9 @@
   "enforce_pan_uniqueness",
   "enforce_expense_account_for_non_stock_items",
   "enable_bulk_cancel",
+  "new_customer_defaults_section",
+  "enable_new_customer_defaults",
+  "enable_new_supplier_controls",
   "tab_break_gst_compliance",
   "gst_compliance_section",
   "block_purchase_invoice_same_gstin",
@@ -159,6 +162,25 @@
    "fieldname": "enable_bulk_cancel",
    "fieldtype": "Check",
    "label": "Enable Bulk Cancel (all supported doctypes)"
+  },
+  {
+   "fieldname": "new_customer_defaults_section",
+   "fieldtype": "Section Break",
+   "label": "New Customer / Supplier Controls"
+  },
+  {
+   "default": "0",
+   "description": "When ON, a NEW Customer saved from the Desk form must have at least one Sales Person in the Sales Team, and gets a Rs 1 credit limit for the default company if no credit limit row is entered, so Sales Order, Delivery Note and Sales Invoice are blocked until the party has an advance/credit balance with us or the limit is raised. Applies only to the Desk form: Lead/Quotation conversion, POS Awesome, ecom import, data import, API and quick entry are not affected. Internal customers and existing customers are not affected either.",
+   "fieldname": "enable_new_customer_defaults",
+   "fieldtype": "Check",
+   "label": "Require Sales Person and Rs 1 Credit Limit on New Customers"
+  },
+  {
+   "default": "0",
+   "description": "When ON, a NEW Supplier saved from the Desk form must have a Tax Withholding Category and an Account Manager. Applies only to the Desk form (not import, API or quick entry). Internal suppliers and existing suppliers are not affected.",
+   "fieldname": "enable_new_supplier_controls",
+   "fieldtype": "Check",
+   "label": "Require Tax Withholding Category and Account Manager on New Suppliers"
   },
   {
    "fieldname": "tab_break_gst_compliance",
@@ -726,7 +748,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-10-31 12:00:00.000000",
+ "modified": "2026-12-24 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Business Needed Solutions",
  "name": "BNS Settings",

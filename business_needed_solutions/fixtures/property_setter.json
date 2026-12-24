@@ -209,6 +209,22 @@
  },
  {
   "default_value": null,
+  "doc_type": "Customer",
+  "docstatus": 0,
+  "doctype": "Property Setter",
+  "doctype_or_field": "DocField",
+  "field_name": "account_manager",
+  "is_system_generated": 0,
+  "modified": "2026-12-24 18:30:00",
+  "module": "Business Needed Solutions",
+  "name": "Customer-account_manager-hidden",
+  "property": "hidden",
+  "property_type": "Check",
+  "row_name": null,
+  "value": "1"
+ },
+ {
+  "default_value": null,
   "doc_type": "Purchase Invoice",
   "docstatus": 0,
   "doctype": "Property Setter",
