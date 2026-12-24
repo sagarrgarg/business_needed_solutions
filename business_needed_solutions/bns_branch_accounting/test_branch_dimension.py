@@ -231,6 +231,24 @@ class TestCostCenterValidation(BranchTestBase):
 			doc.save()
 
 
+	def test_a_location_has_one_mirror_at_most(self):
+		# mirror_location is unique, so no second Cost Center (any company) can
+		# mirror a Location and the migration's mirror join never matches two.
+		self.assertTrue(frappe.get_meta("Cost Center").get_field("mirror_location").unique)
+		twin = frappe.get_doc(
+			{
+				"doctype": "Cost Center",
+				"cost_center_name": "BNS Branch Test A Twin",
+				"parent_cost_center": ROOT_CC,
+				"company": COMPANY,
+				"is_group": 0,
+			}
+		).insert(ignore_permissions=True)
+		with self.assertRaises(Exception) as caught:
+			frappe.db.set_value("Cost Center", twin.name, "mirror_location", LOC_A, update_modified=False)
+		self.assertTrue(frappe.db.is_unique_key_violation(caught.exception))
+
+
 class TestSwitch(BranchTestBase):
 	def _settings(self):
 		return frappe.get_single(branch.SETTINGS)
