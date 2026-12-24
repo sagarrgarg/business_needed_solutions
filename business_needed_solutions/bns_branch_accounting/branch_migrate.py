@@ -26,7 +26,8 @@ branch-migrate
    to, so the Cost Center mode fill hooks find it after the switch;
 5. fills billing_branch from billing_location, else from custom_destination
    on internal documents (exact Location name only);
-6. with --from-date leaves every earlier dated row untouched;
+6. with --from-date leaves every earlier dated row untouched, and leaves
+   tables without a posting or transaction date alone (listed as undated);
 7. never deletes or clears a Location, renames, posts, cancels or reposts;
 8. checks changed = expected rows, ledger totals per cost centre = old totals
    plus the moved rows, and unchanged trial balance, party balances and stock
@@ -412,7 +413,16 @@ def migrate(from_date=None, commit=False) -> dict:
 
 	run = Run(commit)
 	mirrors = mirror_map()
-	report = {"run_id": run.id, "tables": [], "derived": [], "unmatched_billing": {}, "listed": [], "checks": {}}
+	report = {
+		"run_id": run.id,
+		"tables": [],
+		"derived": [],
+		"unmatched_billing": {},
+		"listed": [],
+		"checks": {},
+		"skipped": [],
+		"undated": [],
+	}
 	gl_before = _gl_by_cost_center()
 	before = _balances() if commit else None
 	gl_delta = defaultdict(lambda: [0.0, 0.0])
@@ -424,6 +434,7 @@ def migrate(from_date=None, commit=False) -> dict:
 
 	# Step 3: every table with both location and cost_center.
 	specs, skipped = branch_tables()
+	report["skipped"] = skipped
 	for table in skipped:
 		echo(f"  skipped (no company to scope by): {table}")
 	for spec in specs:
@@ -433,7 +444,14 @@ def migrate(from_date=None, commit=False) -> dict:
 		for scope in spec["scopes"]:
 			params = dict(scope["params"])
 			date_sql = ""
-			if from_date and scope["date"]:
+			if from_date and not scope["date"]:
+				# With a from-date every earlier row stays as it is; a table
+				# without a date cannot tell earlier rows apart, so it is left.
+				label = table + (f" (rows of {scope['params']['ptype']})" if scope["join"] else "")
+				report["undated"].append(label)
+				echo(f"  not migrated (no date column): {label}")
+				continue
+			if from_date:
 				date_sql = f" AND {scope['date']} >= %(from_date)s"
 				params["from_date"] = from_date
 			from_where = (

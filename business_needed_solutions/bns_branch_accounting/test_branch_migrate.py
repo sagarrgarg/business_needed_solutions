@@ -261,6 +261,35 @@ class TestMigrate(MigrateBase):
 		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
 		self.assertEqual(self._val("old_rows", "cost_center"), self.default_cc)
 
+	def test_from_date_leaves_undated_tables(self):
+		# No posting or transaction date: a from-date cannot tell old from new.
+		profile = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "POS Profile",
+					"company": COMPANY,
+					"location": LOC_A,
+					"cost_center": self.default_cc,
+				}
+			)
+		)
+		template = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Journal Entry Template",
+					"company": COMPANY,
+					"accounts": [{"account": EXPENSE, "cost_center": self.default_cc, "location": LOC_A}],
+				}
+			)
+		)
+		report = branch_migrate.migrate(from_date="2026-01-01", commit=True)
+		self.assertEqual(frappe.db.get_value("POS Profile", profile.name, "cost_center"), self.default_cc)
+		row = template.accounts[0].name
+		self.assertEqual(frappe.db.get_value("Journal Entry Template Account", row, "cost_center"), self.default_cc)
+		self.assertIn("tabPOS Profile", report["undated"])
+		self.assertIn("tabJournal Entry Template Account (rows of Journal Entry Template)", report["undated"])
+		self.assertEqual(self._val("je_gl", "cost_center"), self.cc_a)
+
 	def test_undo_restores_exactly(self):
 		before = self._state()
 		branch_migrate.migrate(commit=True)
