@@ -35,6 +35,7 @@ from frappe.utils import cint, cstr, date_diff, getdate, today
 
 from business_needed_solutions.bns_branch_accounting import internal_parity as ip
 from business_needed_solutions.bns_branch_accounting import utils
+from business_needed_solutions.bns_branch_accounting.branch import get_billing_branch, get_branch
 
 DN, SI, PR, PI = ip.DN, ip.SI, ip.PR, ip.PI
 _CHUNK = 500
@@ -215,7 +216,7 @@ def parity_findings(filters, doctypes=(SI, PR, PI)):
 				if mismatches:
 					out.append(frappe._dict(
 						doctype=doctype, name=name, posting_date=doc.posting_date, company=doc.company,
-						grand_total=doc.get("grand_total"), location=_s(doc.get("location")),
+						grand_total=doc.get("grand_total"), location=_s(get_branch(doc)),
 						link=link, sender_type=sender_type, sender=sender, mismatches=mismatches,
 					))
 	return out
@@ -337,7 +338,8 @@ def missing_receivers(filters, include_stock=True):
 	rows = []
 	dns = _sources(
 		DN, filters,
-		fields=_opt_field(DN, "billing_location") + _opt_field(DN, "bns_allow_diff_gstin_dn_pr"),
+		fields=_opt_field(DN, "billing_location") + _opt_field(DN, "billing_branch")
+		+ _opt_field(DN, "bns_allow_diff_gstin_dn_pr"),
 	)
 	if dns:
 		names = [d.name for d in dns]
@@ -376,7 +378,7 @@ def missing_receivers(filters, include_stock=True):
 			"IFNULL(d.company_gstin, '') != ''", "IFNULL(d.billing_address_gstin, '') != ''",
 			"d.company_gstin != d.billing_address_gstin",
 		),
-		fields=_opt_field(SI, "billing_location") + """, d.update_stock,
+		fields=_opt_field(SI, "billing_location") + _opt_field(SI, "billing_branch") + """, d.update_stock,
 			EXISTS (SELECT 1 FROM `tabSales Invoice Item` i WHERE i.parent = d.name
 				AND IFNULL(i.delivery_note, '') != '') AS from_dn""",
 	)
@@ -391,7 +393,7 @@ def _missing_row(doctype, src, missing, chain, reason, kind="receiver", **links)
 	return frappe._dict(
 		doctype=doctype, name=src.name, posting_date=src.posting_date, age_days=_age(src.posting_date),
 		grand_total=src.grand_total, company_address=src.company_address,
-		customer_address=src.customer_address, location=_s(src.get("billing_location")),
+		customer_address=src.customer_address, location=_s(get_billing_branch(src)),
 		missing=missing, chain=chain, reason=reason, kind=kind,
 		purchase_receipt=links.get("purchase_receipt"), purchase_invoice=links.get("purchase_invoice"),
 		sales_invoice=links.get("sales_invoice"),
