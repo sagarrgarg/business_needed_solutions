@@ -361,3 +361,24 @@ class TestUnallocatedReport(FillBase):
 	def test_company_required(self):
 		with self.assertRaises(frappe.ValidationError):
 			ube.execute({})
+
+	def test_other_company_refused_for_restricted_user(self):
+		user = "bns-branch-ube@example.com"
+		if not frappe.db.exists("User", user):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": user,
+					"first_name": "Branch Report",
+					"send_welcome_email": 0,
+					"roles": [{"role": "Accounts User"}],
+				}
+			).insert(ignore_permissions=True)
+		frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": "_Test Company"}
+		).insert(ignore_permissions=True)
+		frappe.set_user(user)
+		self.addCleanup(frappe.set_user, "Administrator")
+		with self.assertRaises(frappe.PermissionError):
+			ube.execute({"company": COMPANY})
+		ube.execute({"company": "_Test Company"})  # their own company still runs

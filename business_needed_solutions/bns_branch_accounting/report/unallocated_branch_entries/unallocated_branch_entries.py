@@ -17,6 +17,9 @@ def execute(filters=None):
 	filters = frappe._dict(filters or {})
 	if not filters.get("company"):
 		frappe.throw(_("Select a Company."))
+	# The query below is raw SQL: check the user may see this company (role
+	# and User Permissions) before reading its ledger.
+	frappe.has_permission("Company", "read", doc=filters.company, throw=True)
 	from_date = getdate(filters.get("from_date") or add_months(get_first_day(today()), -11))
 	to_date = getdate(filters.get("to_date") or today())
 	default_cc = frappe.get_cached_value("Company", filters.company, "cost_center") or ""
