@@ -1,16 +1,19 @@
 """
 BNS Branch Accounting - moving a site from Location to Cost Center branches.
 
-Three bench commands call this module; nothing runs it automatically:
+BNS Branch Accounting Settings > Branch > Branch Migration runs this module
+(System Manager, one background job at a time; see start and run_job); nothing
+runs it automatically:
 
-    bench --site X branch-create-cost-centers --file map.csv [--commit]
-    bench --site X branch-migrate [--from-date YYYY-MM-DD] [--commit]
-    bench --site X branch-migrate-undo [--run RUN_ID] [--commit]
+    Create Branch Cost Centers   create_cost_centers(file_path, commit)
+    Migrate: Dry Run / Commit    migrate(from_date, commit)
+    Undo Last Migration          undo(run_id, commit)
 
-Without --commit they only report what would change. With --commit the repost
-queues must be empty and the branch dimension must still be Location.
+A dry run only reports what would change. A commit needs empty repost queues
+and the branch dimension still on Location. Each run's report is saved in
+Settings.branch_migration_report.
 
-branch-migrate
+migrate
 1. reads Location -> Cost Center from Cost Center.mirror_location;
 2. backs up (table, row, field, old value, new value) for every value it
    changes, in `tabBNS Branch Migration Backup`;
@@ -37,7 +40,7 @@ branch-migrate
    plus the moved rows, and unchanged trial balance, party balances and stock
    balances; only then writes branch_migration_verified_on.
 
-branch-migrate-undo restores every backed-up value whose current value is still
+undo restores every backed-up value whose current value is still
 the migrated one (newest run first) and clears branch_migration_verified_on.
 """
 
@@ -50,6 +53,7 @@ from collections import defaultdict
 import frappe
 from frappe import _
 from frappe.utils import add_days, cint, flt, getdate, now_datetime
+from frappe.utils.background_jobs import is_job_enqueued
 
 from business_needed_solutions.bns_branch_accounting.branch import (
 	COST_CENTER,
@@ -202,7 +206,7 @@ def resolve_from_date(from_date=None) -> frappe._dict:
 
 
 # ---------------------------------------------------------------------------
-# branch-create-cost-centers
+# Create Branch Cost Centers
 # ---------------------------------------------------------------------------
 
 
@@ -277,7 +281,7 @@ def create_cost_centers(file_path, commit=False) -> dict:
 		echo(f"  ! {err}")
 
 	if not commit:
-		echo("Dry run: nothing written. Add --commit to apply.")
+		echo("Dry run: nothing written.")
 		return plan
 	if plan["errors"]:
 		frappe.throw(_("Fix the errors above first; nothing was written."))
@@ -496,7 +500,7 @@ def _unallocated(alias, company_expr):
 
 
 # ---------------------------------------------------------------------------
-# branch-migrate
+# Migrate
 # ---------------------------------------------------------------------------
 
 
@@ -543,8 +547,9 @@ def migrate(from_date=None, commit=False) -> dict:
 	report["skipped"] = skipped
 	for table in skipped:
 		echo(f"  skipped (no company to scope by): {table}")
-	for spec in specs:
+	for i, spec in enumerate(specs):
 		table = spec["table"]
+		_progress(i, len(specs) + 2, table)
 		t0 = time.monotonic()
 		exp_total = chg_total = 0
 		for scope in spec["scopes"]:
@@ -577,8 +582,11 @@ def migrate(from_date=None, commit=False) -> dict:
 			echo(f"  {table}: {exp_total} rows" + (f", changed {chg_total}" if commit else "") + f" ({secs:.2f}s)")
 
 	# Steps 4 and 5.
+	_progress(len(specs), len(specs) + 2, _("Rows without a Location"))
 	_derive(run, mirrors, from_date, report, gl_delta)
+	_progress(len(specs) + 1, len(specs) + 2, _("Billing branch"))
 	_fill_billing_branch(run, from_date, report)
+	_progress(len(specs) + 2, len(specs) + 2, _("Checks"))
 
 	# What is still without a branch: GL rows with no Location, by voucher type.
 	date_sql = " AND g.posting_date >= %(from_date)s" if from_date else ""
@@ -595,7 +603,7 @@ def migrate(from_date=None, commit=False) -> dict:
 			echo(f"    {vtype}: {n}")
 
 	if not commit:
-		echo(f"Dry run: nothing written ({time.monotonic() - started:.1f}s). Add --commit to apply.")
+		echo(f"Dry run: nothing written ({time.monotonic() - started:.1f}s).")
 		return report
 
 	# Step 8: checks.
@@ -618,10 +626,7 @@ def migrate(from_date=None, commit=False) -> dict:
 		frappe.db.set_single_value(SETTINGS, "branch_migration_verified_on", now_datetime())
 		echo(f"Verified. branch_migration_verified_on written ({time.monotonic() - started:.1f}s).")
 	else:
-		echo(
-			"Checks failed: not verified. Undo with: "
-			f"bench --site {frappe.local.site} branch-migrate-undo --run {run.id} --commit"
-		)
+		echo(f"Checks failed: not verified. Undo run {run.id} with Undo Last Migration.")
 	frappe.db.commit()
 	clear_branch_cache()
 	report["ok"] = ok
@@ -890,7 +895,7 @@ def _fill_billing_branch(run, from_date, report):
 
 
 # ---------------------------------------------------------------------------
-# branch-migrate-undo
+# Undo
 # ---------------------------------------------------------------------------
 
 
@@ -912,7 +917,8 @@ def undo(run_id=None, commit=False) -> dict:
 		)
 	)
 	restored = kept = 0
-	for rid in runs:
+	for n, rid in enumerate(runs):
+		_progress(n, len(runs), rid)
 		# Newest batch first, so a value changed twice returns to the oldest value.
 		for batch, table, field in frappe.db.sql(
 			f"""SELECT DISTINCT batch, tab, field FROM `{BACKUP_TABLE}`
@@ -944,5 +950,254 @@ def undo(run_id=None, commit=False) -> dict:
 		clear_branch_cache()
 		echo(f"Restored {restored} values; kept {kept} that changed after the migration.")
 	else:
-		echo(f"Dry run: {restored} values would be restored, {kept} kept. Add --commit to apply.")
-	return {"restored": restored, "kept": kept}
+		echo(f"Dry run: {restored} values would be restored, {kept} kept.")
+	return {"restored": restored, "kept": kept, "runs": runs}
+
+
+# ---------------------------------------------------------------------------
+# BNS Branch Accounting Settings > Branch Migration (form buttons)
+# ---------------------------------------------------------------------------
+
+JOB_ID = "bns_branch_migration"
+EVENT = "bns_branch_migration"
+OPERATIONS = ("create_cost_centers", "migrate", "undo")
+
+
+def _progress(done, total, label=""):
+	"""Tell the user who started the job how far it is (no-op outside a job)."""
+	user = getattr(frappe.local, "bns_branch_job_user", None)
+	if user:
+		frappe.publish_realtime(EVENT, {"progress": [done, total], "label": label}, user=user)
+
+
+def _saved_from_date():
+	value = frappe.db.get_single_value(SETTINGS, "branch_migrate_from_date")
+	return value if value and getattr(value, "year", 2) > 1 else None
+
+
+def _map_file_path() -> str:
+	url = frappe.db.get_single_value(SETTINGS, "branch_map_file")
+	if not url:
+		frappe.throw(_("Attach the Branch Map (CSV) and save the form first."), title=_("Branch Map"))
+	name = frappe.db.get_value("File", {"file_url": url}, "name")
+	if not name or not url.lower().endswith(".csv"):
+		frappe.throw(_("Branch Map must be an attached .csv file."), title=_("Branch Map"))
+	return frappe.get_doc("File", name).get_full_path()
+
+
+def last_run_id():
+	"""The newest migration run that still has values to restore."""
+	if not frappe.db.table_exists(BACKUP):
+		return None
+	runs = frappe.db.sql_list(
+		f"SELECT run_id FROM `{BACKUP_TABLE}` WHERE restored = 0 GROUP BY run_id ORDER BY MAX(id) DESC LIMIT 1"
+	)
+	return runs[0] if runs else None
+
+
+@frappe.whitelist()
+def get_migration_status(from_date=None) -> dict:
+	"""Effective from-date (for the form's From Date or the saved one) and job state."""
+	frappe.only_for("System Manager")
+	status = {"running": is_job_enqueued(JOB_ID), "mode": get_branch_mode(), "last_run": last_run_id()}
+	try:
+		resolved = resolve_from_date(from_date or _saved_from_date())
+		status.update(from_date=resolved.date, reason=resolved.reason)
+	except frappe.ValidationError as e:
+		frappe.clear_messages()
+		status["error"] = frappe.utils.strip_html(str(e))
+	return status
+
+
+@frappe.whitelist()
+def start(operation, commit=0):
+	"""Start one Branch Migration operation as a background job on the long queue.
+
+	Only one runs at a time. Inputs come from the saved Settings. Refusals that
+	can be known up front (closed period, mode, reposts, missing file) are
+	raised here, before anything is queued; the job checks them again.
+	"""
+	frappe.only_for("System Manager")
+	commit = cint(commit)
+	if operation not in OPERATIONS:
+		frappe.throw(_("Unknown operation {0}").format(operation))
+	if is_job_enqueued(JOB_ID):
+		frappe.throw(_("A branch migration job is already queued or running. Wait for it to finish."))
+
+	kwargs = {}
+	if operation == "create_cost_centers":
+		kwargs["file_path"] = _map_file_path()
+	elif operation == "migrate":
+		kwargs["from_date"] = resolve_from_date(_saved_from_date()).date
+		if commit and get_branch_mode() == COST_CENTER:
+			frappe.throw(_("Branch Dimension is Cost Center: migrate only while it is Location."))
+	else:
+		kwargs["run_id"] = last_run_id()
+		if not kwargs["run_id"]:
+			frappe.throw(_("There is no migration to undo."))
+		if commit and get_branch_mode() == COST_CENTER:
+			frappe.throw(_("Switch Branch Dimension back to Location before undoing the migration."))
+	if commit:
+		_require_commit_ok()
+
+	result = frappe.enqueue(
+		"business_needed_solutions.bns_branch_accounting.branch_migrate.run_job",
+		queue="long",
+		timeout=6 * 3600,
+		job_id=JOB_ID,
+		deduplicate=True,
+		now=frappe.flags.in_test,
+		operation=operation,
+		commit=commit,
+		user=frappe.session.user,
+		**kwargs,
+	)
+	# Tests run the job inline and get its result; the desk waits for EVENT.
+	return result if frappe.flags.in_test else {"queued": True}
+
+
+def run_job(operation, commit=0, user=None, **kwargs) -> dict:
+	"""Background job: run one operation, save its report on the Settings and
+	tell the user. A refusal or error rolls back and is reported, not raised."""
+	commit = cint(commit)
+	frappe.local.bns_branch_job_user = user
+	fn = {"create_cost_centers": create_cost_centers, "migrate": migrate, "undo": undo}[operation]
+	started = now_datetime()
+	try:
+		result = fn(commit=commit, **kwargs)
+		text = format_report(operation, commit, result, started, user)
+		# A plan with errors cannot be committed; a dry run has no checks.
+		ok = bool(result.get("ok", not result.get("errors")))
+	except Exception as e:
+		frappe.db.rollback()
+		if not isinstance(e, frappe.ValidationError):
+			frappe.log_error(title=_("Branch migration failed"))
+		frappe.clear_messages()
+		message = frappe.utils.strip_html(str(e).replace("<br>", "\n"))
+		result = {"ok": False, "error": message}
+		if commit and operation == "migrate":
+			after = _("Tables finished before the stop stay migrated; a rerun picks up where this one stopped.")
+		else:
+			after = _("Nothing was written.")
+		text = "\n".join([_header(operation, commit, started, user), _("Stopped: {0}").format(message), after])
+		ok = False
+	finally:
+		frappe.local.bns_branch_job_user = None
+	frappe.db.set_single_value(SETTINGS, "branch_migration_report", text, update_modified=False)
+	frappe.db.commit()
+	result["ok"] = ok
+	result["report"] = text
+	if user:
+		frappe.publish_realtime(
+			EVENT, {"done": 1, "operation": operation, "commit": commit, "ok": ok, "report": text}, user=user
+		)
+	return result
+
+
+# ---------------------------------------------------------------------------
+# Report text
+# ---------------------------------------------------------------------------
+
+def _header(operation, commit, started, user) -> str:
+	title = {
+		"create_cost_centers": _("Create Branch Cost Centers"),
+		"migrate": _("Branch Migration"),
+		"undo": _("Undo Branch Migration"),
+	}[operation]
+	mode = _("COMMIT") if commit else _("Dry run")
+	return f"{title}: {mode} - {started:%Y-%m-%d %H:%M:%S} - {user or frappe.session.user}"
+
+
+def format_report(operation, commit, result, started=None, user=None) -> str:
+	"""Plain-text report of one run, shown on the Settings form."""
+	started = started or now_datetime()
+	lines = [_header(operation, commit, started, user)]
+	add = lines.append
+
+	if operation == "create_cost_centers":
+		add(
+			_("Create: {0}  Update: {1}  Unchanged: {2}  Errors: {3}").format(
+				len(result["create"]), len(result["update"]), len(result["unchanged"]), len(result["errors"])
+			)
+		)
+		for name, vals in result["create"]:
+			add(f"  + {name}: {vals}")
+		for name, diff in result["update"]:
+			add(f"  ~ {name}: {diff}")
+		for err in result["errors"]:
+			add(f"  ! {err}")
+		add(_("Committed.") if commit else _("Dry run: nothing written."))
+		return "\n".join(lines)
+
+	if operation == "undo":
+		add(_("Run: {0}").format(", ".join(result.get("runs") or []) or "-"))
+		if commit:
+			add(_("Restored {0} values; kept {1} that changed after the migration.").format(result["restored"], result["kept"]))
+			add(_("Branch Migration Verified On cleared."))
+		else:
+			add(_("Dry run: {0} values would be restored, {1} kept.").format(result["restored"], result["kept"]))
+		return "\n".join(lines)
+
+	# migrate
+	if result.get("from_date"):
+		add(_("From date: {0} ({1})").format(result["from_date"], result["from_date_reason"]))
+	else:
+		add(_("From date: none ({0})").format(result["from_date_reason"]))
+	add(_("Run: {0}").format(result["run_id"]))
+	add("")
+	add(_("Tables (expected / changed / seconds):"))
+	quiet = 0
+	for t in result["tables"] + [dict(d, table=d["kind"]) for d in result["derived"]]:
+		if not t["expected"] and not t["changed"]:
+			quiet += 1
+			continue
+		changed = t["changed"] if commit else "-"
+		add(f"  {t['table']}: {t['expected']} / {changed} / {t['seconds']}")
+	if quiet:
+		add("  " + _("{0} other tables: nothing to change.").format(quiet))
+
+	if result.get("listed"):
+		add("")
+		add(_("Left without a branch (GL rows with no Location, by voucher type):"))
+		for vtype, n in result["listed"]:
+			add(f"  {vtype}: {n}")
+	unmatched = {k: v for k, v in (result.get("unmatched_billing") or {}).items() if v}
+	if unmatched:
+		add("")
+		add(_("Internal documents left without a billing branch (no exact Location match):"))
+		for doctype, names in unmatched.items():
+			more = f" (+{len(names) - 20})" if len(names) > 20 else ""
+			add(f"  {doctype}: {len(names)}: {', '.join(names[:20])}{more}")
+	if result.get("ambiguous_warehouses"):
+		add("")
+		add(_("Warehouses linked to several branches (set Warehouse > Cost Center to choose one):"))
+		for w in result["ambiguous_warehouses"]:
+			add(f"  {w}")
+	if result.get("undated"):
+		add("")
+		add(_("Not migrated (no date column, a from-date applies):"))
+		for t in result["undated"]:
+			add(f"  {t}")
+	if result.get("skipped"):
+		add("")
+		add(_("Skipped (no company to scope by):"))
+		for t in result["skipped"]:
+			add(f"  {t}")
+
+	add("")
+	if not commit:
+		add(_("Dry run: nothing written."))
+		return "\n".join(lines)
+	for name, passed in result["checks"].items():
+		add(_("check {0}: {1}").format(name, _("ok") if passed else _("FAILED")))
+	if result.get("ok"):
+		add(_("Verified: Branch Migration Verified On written."))
+	else:
+		add(
+			_(
+				"Checks failed: the site is NOT marked verified. If anyone posted, cancelled or reposted"
+				" while this ran, the totals moved under it. Run Migrate: Commit again when nobody is"
+				" posting (it only moves what is left), or use Undo Last Migration."
+			)
+		)
+	return "\n".join(lines)

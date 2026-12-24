@@ -514,3 +514,126 @@ class TestCreateCostCenters(MigrateBase):
 		self.assertTrue(plan["errors"])
 		with self.assertRaises(frappe.ValidationError):
 			branch_migrate.create_cost_centers(path, commit=True)
+
+
+class TestSettingsApi(MigrateBase):
+	"""The Settings form buttons: start() runs inline in tests (now=in_test)."""
+
+	def setUp(self):
+		super().setUp()
+		for field in ("accounting_rewrite_cutoff_fy", "branch_migrate_from_date", "branch_map_file"):
+			frappe.db.set_single_value(branch.SETTINGS, field, None)
+
+	def _report(self):
+		return frappe.db.get_single_value(branch.SETTINGS, "branch_migration_report") or ""
+
+	def test_only_system_manager(self):
+		frappe.set_user("Guest")
+		self.addCleanup(frappe.set_user, "Administrator")
+		with self.assertRaises(frappe.PermissionError):
+			branch_migrate.start("migrate")
+		with self.assertRaises(frappe.PermissionError):
+			branch_migrate.get_migration_status()
+
+	def test_dry_run_writes_report_and_changes_nothing(self):
+		before = self._state()
+		result = branch_migrate.start("migrate")
+		self.assertEqual(before, self._state())
+		self.assertTrue(result["ok"])
+		report = self._report()
+		self.assertIn("Dry run", report)
+		self.assertIn("From date", report.splitlines()[1])
+		self.assertIn("tabGL Entry", report)
+
+	def test_commit_verifies_and_reports(self):
+		result = branch_migrate.start("migrate", commit=1)
+		self.assertTrue(result["ok"], self._report())
+		self.assertEqual(self._val("je_gl", "cost_center"), self.cc_a)
+		report = self._report()
+		self.assertIn("Verified", report)
+		self.assertIn("check rows: ok", report)
+
+	def test_failed_checks_say_so_plainly(self):
+		with patch.object(branch_migrate, "_balances", side_effect=[{"trial balance": 1}, {"trial balance": 2}]):
+			result = branch_migrate.start("migrate", commit=1)
+		self.assertFalse(result["ok"])
+		report = self._report()
+		self.assertIn("check trial balance: FAILED", report)
+		self.assertIn("nobody is posting", report)
+
+	def test_uses_saved_from_date_and_lists_undated(self):
+		frappe.db.set_single_value(branch.SETTINGS, "branch_migrate_from_date", "2026-01-01")
+		_raw_insert(frappe.get_doc({"doctype": "POS Profile", "company": COMPANY, "location": LOC_A}))
+		branch_migrate.start("migrate", commit=1)
+		self.assertEqual(self._val("old_gl", "cost_center"), self.default_cc)
+		report = self._report()
+		self.assertIn("2026-01-01", report.splitlines()[1])
+		self.assertIn("Not migrated (no date column", report)
+		self.assertIn("tabPOS Profile", report)
+
+	def test_from_date_before_closing_refused_before_queueing(self):
+		pcv = frappe.get_doc(
+			{"doctype": "Period Closing Voucher", "company": COMPANY, "period_end_date": "2025-12-31"}
+		)
+		pcv.docstatus = 1
+		_raw_insert(pcv)
+		frappe.db.set_single_value(branch.SETTINGS, "branch_migrate_from_date", "2025-06-01")
+		with patch.object(frappe, "enqueue") as enqueue:
+			with self.assertRaisesRegex(frappe.ValidationError, "Period Closing Voucher"):
+				branch_migrate.start("migrate")
+			enqueue.assert_not_called()
+		status = branch_migrate.get_migration_status()
+		self.assertIn("Period Closing Voucher", status["error"])
+
+	def test_status_shows_default_from_date(self):
+		frappe.db.set_single_value(branch.SETTINGS, "accounting_rewrite_cutoff_fy", "_Test Fiscal Year 2026")
+		status = branch_migrate.get_migration_status()
+		self.assertEqual(str(status["from_date"]), "2026-01-01")
+		self.assertIn("Accounting Rewrite Cutoff", status["reason"])
+
+	def test_one_job_at_a_time(self):
+		with patch.object(branch_migrate, "is_job_enqueued", lambda job_id: True):
+			with self.assertRaisesRegex(frappe.ValidationError, "already"):
+				branch_migrate.start("migrate")
+
+	def test_enqueued_on_long_queue_with_fixed_job_id(self):
+		with patch.object(frappe, "enqueue") as enqueue:
+			branch_migrate.start("migrate", commit=1)
+		kwargs = enqueue.call_args.kwargs
+		self.assertEqual(kwargs["queue"], "long")
+		self.assertEqual(kwargs["job_id"], branch_migrate.JOB_ID)
+		self.assertTrue(kwargs["deduplicate"])
+
+	def test_undo_last_migration(self):
+		before = self._state()
+		branch_migrate.start("migrate", commit=1)
+		dry = branch_migrate.start("undo")
+		self.assertNotEqual(before, self._state())
+		self.assertGreater(dry["restored"], 0)
+		branch_migrate.start("undo", commit=1)
+		self.assertEqual(before, self._state())
+		self.assertIn("Restored", self._report())
+
+	def test_create_cost_centers_from_attached_csv(self):
+		loc = "BNS Branch Test Loc Csv"
+		ensure_location(loc, "BTC", None, None)
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "bns_branch_map_test.csv",
+				"is_private": 1,
+				"content": f"location,company,cost_center_name\n{loc},{COMPANY},BNS Branch Test Csv\n",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(lambda: os.path.exists(file.get_full_path()) and os.remove(file.get_full_path()))
+		frappe.db.set_single_value(branch.SETTINGS, "branch_map_file", file.file_url)
+		result = branch_migrate.start("create_cost_centers")
+		self.assertEqual(len(result["create"]), 1)
+		self.assertIn("Create: 1", self._report())
+		self.assertFalse(frappe.db.exists("Cost Center", {"mirror_location": loc}))
+		branch_migrate.start("create_cost_centers", commit=1)
+		self.assertTrue(frappe.db.exists("Cost Center", {"mirror_location": loc}))
+
+	def test_create_cost_centers_needs_a_file(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "Branch Map"):
+			branch_migrate.start("create_cost_centers")
