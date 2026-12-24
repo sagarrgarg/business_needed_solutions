@@ -445,19 +445,20 @@ class TestFromDate(MigrateBase):
 		self._pcv("2026-06-30", company="_Test Company")  # not a branch company
 		self._rewrite_cutoff("_Test Fiscal Year 2026")
 		resolved = branch_migrate.resolve_from_date()
-		self.assertEqual(str(resolved.date), "2026-04-01")
-		self.assertIn(pcv, resolved.reason)
+		self.assertEqual(str(resolved.companies[COMPANY].date), "2026-04-01")
+		self.assertIn(pcv, resolved.companies[COMPANY].reason)
+		self.assertNotIn("_Test Company", resolved.companies)
 
 	def test_later_rewrite_cutoff_wins_over_closing(self):
 		self._pcv("2025-06-30")
 		self._rewrite_cutoff("_Test Fiscal Year 2026")
-		self.assertEqual(str(branch_migrate.resolve_from_date().date), "2026-01-01")
+		self.assertEqual(str(branch_migrate.resolve_from_date().companies[COMPANY].date), "2026-01-01")
 
 	def test_default_skips_a_closed_accounting_period(self):
 		name = self._accounting_period("2026-01-01", "2026-06-30")
 		resolved = branch_migrate.resolve_from_date()
-		self.assertEqual(str(resolved.date), "2026-07-01")
-		self.assertIn(name, resolved.reason)
+		self.assertEqual(str(resolved.companies[COMPANY].date), "2026-07-01")
+		self.assertIn(name, resolved.companies[COMPANY].reason)
 
 	def test_from_date_before_last_closing_is_refused(self):
 		self._pcv("2025-12-31")
@@ -476,12 +477,50 @@ class TestFromDate(MigrateBase):
 			branch_migrate.migrate(from_date="2026-03-01")
 		# An open (unticked) period does not count.
 		frappe.db.sql("UPDATE `tabClosed Document` SET closed = 0 WHERE document_type = 'Journal Entry'")
-		self.assertIsNone(branch_migrate.resolve_from_date().date)
+		self.assertIsNone(branch_migrate.resolve_from_date().companies[COMPANY].date)
 
 	def test_explicit_later_date_is_kept(self):
 		self._pcv("2025-12-31")
 		resolved = branch_migrate.resolve_from_date("2026-02-01")
 		self.assertEqual(str(resolved.date), "2026-02-01")
+		self.assertEqual(str(resolved.companies[COMPANY].date), "2026-02-01")
+
+	def _second_branch_company(self):
+		ensure_location("BNS Branch Test Loc TC", "BTT", None, None)
+		cc = frappe.get_doc(
+			{
+				"doctype": "Cost Center",
+				"cost_center_name": "BNS Branch Test TC",
+				"parent_cost_center": "_Test Company - _TC",
+				"company": "_Test Company",
+				"is_group": 0,
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value(
+			"Cost Center", cc.name, {"mirror_location": "BNS Branch Test Loc TC", "branch_code": "BTT"}
+		)
+
+	def test_each_company_has_its_own_floor(self):
+		self._second_branch_company()
+		self._pcv("2025-03-31")
+		self._pcv("2026-03-31", company="_Test Company")
+		resolved = branch_migrate.resolve_from_date()
+		self.assertEqual(str(resolved.companies[COMPANY].date), "2025-04-01")
+		self.assertEqual(str(resolved.companies["_Test Company"].date), "2026-04-01")
+		report = branch_migrate.migrate(commit=True)
+		self.assertTrue(report["ok"], report["checks"])
+		# Open in its own company, so not held back by the other's later close.
+		self.assertEqual(self._val("old_gl", "cost_center"), self.cc_b)
+		text = branch_migrate.format_report("migrate", 1, report)
+		self.assertIn("_Test Company: 2026-04-01", text)
+		self.assertIn(f"{COMPANY}: 2025-04-01", text)
+
+	def test_from_date_before_one_company_floor_is_refused_naming_it(self):
+		self._second_branch_company()
+		self._pcv("2025-03-31")
+		self._pcv("2026-03-31", company="_Test Company")
+		with self.assertRaisesRegex(frappe.ValidationError, "_Test Company"):
+			branch_migrate.migrate(from_date="2025-06-01")
 
 
 class TestPreconditions(MigrateBase):
@@ -642,6 +681,21 @@ class TestSettingsApi(MigrateBase):
 		status = branch_migrate.get_migration_status()
 		self.assertEqual(str(status["from_date"]), "2026-01-01")
 		self.assertIn("Accounting Rewrite Cutoff", status["reason"])
+
+	def test_blank_date_uses_each_company_default(self):
+		# Cutoff 2026-01-01 is before this company's close: not a refusal, the
+		# company starts the day after its close.
+		frappe.db.set_single_value(branch.SETTINGS, "accounting_rewrite_cutoff_fy", "_Test Fiscal Year 2026")
+		pcv = frappe.get_doc(
+			{"doctype": "Period Closing Voucher", "company": COMPANY, "period_end_date": "2026-03-31"}
+		)
+		pcv.docstatus = 1
+		_raw_insert(pcv)
+		result = branch_migrate.start("migrate")
+		self.assertTrue(result["ok"], self._report())
+		self.assertIn(f"{COMPANY}: 2026-04-01", self._report())
+		status = branch_migrate.get_migration_status()
+		self.assertEqual(str(status["companies"][0]["date"]), "2026-04-01")
 
 	def test_one_job_at_a_time(self):
 		with patch.object(branch_migrate, "is_job_enqueued", lambda job_id: True):

@@ -31,10 +31,10 @@ migrate
    on internal documents (exact Location name only);
 6. with a from-date leaves every earlier dated row untouched, and leaves
    tables without a posting or transaction date alone (listed as undated);
-   a blank from-date defaults to the later of the Accounting Rewrite Cutoff
-   and the day after the last closed period (Period Closing Voucher or closed
-   Accounting Period); a from-date before that day is refused
-   (resolve_from_date);
+   a blank from-date defaults, for each company, to the later of the
+   Accounting Rewrite Cutoff and the day after the company's last closed
+   period (Period Closing Voucher or closed Accounting Period); a from-date
+   before a company's first open day is refused (resolve_from_date);
 7. never deletes or clears a Location, renames, posts, cancels or reposts;
 8. checks changed = expected rows, ledger totals per cost centre = old totals
    plus the moved rows, and unchanged trial balance, party balances and stock
@@ -127,85 +127,126 @@ def branch_companies() -> list[str]:
 	) or frappe.db.sql_list("SELECT name FROM `tabCompany`")
 
 
-def _closing_floor(companies) -> tuple:
-	"""(first open date, reason, kind) after the latest submitted Period Closing
-	Voucher and the latest closed Accounting Period of the companies; kind is
-	"pcv" or "period". (None, None, None) when there is neither."""
-	floor, reason, kind = None, None, None
-	pcv = frappe.db.sql(
-		"""SELECT name, company, period_end_date FROM `tabPeriod Closing Voucher`
-		WHERE docstatus = 1 AND company IN %(companies)s
-		ORDER BY period_end_date DESC LIMIT 1""",
+def closing_floors(companies) -> dict:
+	"""{company: {date, reason, kind}}: the first open day after the company's
+	latest submitted Period Closing Voucher (kind "pcv") or closed Accounting
+	Period (kind "period"), whichever is later. Companies with neither are left out."""
+	floors = {}
+	for r in frappe.db.sql(
+		"""SELECT p.name, p.company, p.period_end_date AS end_date FROM `tabPeriod Closing Voucher` p
+		WHERE p.docstatus = 1 AND p.company IN %(companies)s
+		AND p.period_end_date = (SELECT MAX(x.period_end_date) FROM `tabPeriod Closing Voucher` x
+			WHERE x.docstatus = 1 AND x.company = p.company)""",
 		{"companies": tuple(companies)},
 		as_dict=True,
-	)
-	if pcv:
-		floor, kind = add_days(pcv[0].period_end_date, 1), "pcv"
-		reason = _("the day after Period Closing Voucher {0} ({1}, to {2})").format(
-			pcv[0].name, pcv[0].company, pcv[0].period_end_date
+	):
+		floors[r.company] = frappe._dict(
+			date=getdate(add_days(r.end_date, 1)),
+			kind="pcv",
+			reason=_("the day after Period Closing Voucher {0} (to {1})").format(r.name, r.end_date),
 		)
-	period = frappe.db.sql(
+	for r in frappe.db.sql(
 		"""SELECT ap.name, ap.company, ap.end_date FROM `tabAccounting Period` ap
 		WHERE ap.disabled = 0 AND ap.company IN %(companies)s
 		AND EXISTS (SELECT 1 FROM `tabClosed Document` cd WHERE cd.parent = ap.name
 			AND cd.parenttype = 'Accounting Period' AND cd.closed = 1)
-		ORDER BY ap.end_date DESC LIMIT 1""",
+		ORDER BY ap.end_date""",
 		{"companies": tuple(companies)},
 		as_dict=True,
-	)
-	if period and (not floor or add_days(period[0].end_date, 1) > floor):
-		floor, kind = add_days(period[0].end_date, 1), "period"
-		reason = _("the day after closed Accounting Period {0} ({1}, to {2})").format(
-			period[0].name, period[0].company, period[0].end_date
-		)
-	return (getdate(floor) if floor else None), reason, kind
+	):
+		day = getdate(add_days(r.end_date, 1))
+		if r.company not in floors or day > floors[r.company].date:
+			floors[r.company] = frappe._dict(
+				date=day,
+				kind="period",
+				reason=_("the day after closed Accounting Period {0} (to {1})").format(r.name, r.end_date),
+			)
+	return floors
 
 
 def resolve_from_date(from_date=None) -> frappe._dict:
-	"""The from-date a migration uses, and why.
+	"""The from-date a migration uses for each branch company, and why.
 
-	Blank: the later of the Accounting Rewrite Cutoff (start of its Fiscal Year)
-	and the first day after the last closed period (Period Closing Voucher or
-	closed Accounting Period) of the branch companies; None when neither exists.
-	A date before that first open day is refused: a Period Closing Voucher closes
-	Profit and Loss per cost centre and per accounting dimension, and its rows
-	and Account Closing Balance would no longer match the moved rows.
+	Returns {date, reason, companies: {company: {date, reason}}}: date is the
+	From Date given, else the Accounting Rewrite Cutoff (start of its Fiscal
+	Year), else None; each company's date is the later of that and the first
+	day after the company's last closed period (Period Closing Voucher or
+	closed Accounting Period). None means every row of the company.
+	A given From Date before a company's first open day is refused, naming the
+	company: a Period Closing Voucher closes Profit and Loss per cost centre and
+	per accounting dimension, so its rows and Account Closing Balance would no
+	longer match the moved rows.
 	"""
 	from business_needed_solutions.bns_branch_accounting.utils import _get_accounting_rewrite_cutoff_date
 
-	floor, floor_reason, kind = _closing_floor(branch_companies())
+	companies = branch_companies()
+	floors = closing_floors(companies)
 	if from_date:
-		from_date = getdate(from_date)
-		if floor and from_date < floor:
-			if kind == "pcv":
+		base = getdate(from_date)
+		base_reason = _("From Date set in the Branch Migration section")
+		for company in companies:
+			floor = floors.get(company)
+			if not floor or base >= floor.date:
+				continue
+			if floor.kind == "pcv":
 				msg = _(
-					"From Date {0} is before {1}, {2}. A Period Closing Voucher closes Profit and Loss"
-					" per cost centre and per accounting dimension. Moving rows of a closed year to other"
-					" cost centres would leave that year's Profit and Loss not netting to zero per cost"
-					" centre, and its Account Closing Balance would no longer match the ledger. Use {1} or later."
+					"From Date {0} is before {1} for {2}, {3}. A Period Closing Voucher closes Profit and"
+					" Loss per cost centre and per accounting dimension. Moving rows of a closed year to"
+					" other cost centres would leave that year's Profit and Loss not netting to zero per"
+					" cost centre, and its Account Closing Balance would no longer match the ledger."
+					" Use {1} or later."
 				)
 			else:
 				msg = _(
-					"From Date {0} is before {1}, {2}. Rows inside a closed Accounting Period must not"
-					" change. Use {1} or later."
+					"From Date {0} is before {1} for {2}, {3}. Rows inside a closed Accounting Period"
+					" must not change. Use {1} or later."
 				)
-			frappe.throw(msg.format(from_date, floor, floor_reason), title=_("Closed period"))
-		return frappe._dict(date=from_date, reason=_("From Date set in the Branch Migration section"))
+			frappe.throw(msg.format(base, floor.date, company, floor.reason), title=_("Closed period"))
+	else:
+		cutoff = _get_accounting_rewrite_cutoff_date()
+		base = getdate(cutoff) if cutoff else None
+		if base:
+			fy = frappe.db.get_single_value(SETTINGS, "accounting_rewrite_cutoff_fy")
+			base_reason = _("Default: the Accounting Rewrite Cutoff ({0})").format(fy)
+		elif floors:
+			base_reason = _("Default: no Accounting Rewrite Cutoff; each company from its last closed period")
+		else:
+			base_reason = _("No Accounting Rewrite Cutoff and no closed period: every row is migrated")
 
-	candidates = []
-	cutoff = _get_accounting_rewrite_cutoff_date()
-	if cutoff:
-		fy = frappe.db.get_single_value(SETTINGS, "accounting_rewrite_cutoff_fy")
-		candidates.append((getdate(cutoff), _("the Accounting Rewrite Cutoff ({0})").format(fy)))
-	if floor:
-		candidates.append((floor, floor_reason))
-	if not candidates:
-		return frappe._dict(
-			date=None,
-			reason=_("No Accounting Rewrite Cutoff and no closed period: every row is migrated"),
-		)
-	date, reason = max(candidates, key=lambda c: c[0])
-	return frappe._dict(date=date, reason=_("Default: {0}").format(reason))
+	per_company = {}
+	for company in companies:
+		floor = floors.get(company)
+		if floor and (not base or floor.date > base):
+			per_company[company] = frappe._dict(date=floor.date, reason=floor.reason)
+		elif base:
+			per_company[company] = frappe._dict(date=base, reason=base_reason)
+		else:
+			per_company[company] = frappe._dict(date=None, reason=_("every row"))
+	return frappe._dict(date=base, reason=base_reason, companies=per_company)
+
+
+def _date_filter(date_expr, company_expr, dates) -> tuple[str, dict]:
+	"""(" AND ...", params) keeping rows dated on or after their company's
+	from-date; ("", {}) when no company has one."""
+	dated = sorted((c, d) for c, d in dates.items() if d)
+	if not dated:
+		return "", {}
+	params, whens = {}, []
+	for i, (company, date) in enumerate(dated):
+		params[f"fd_c{i}"], params[f"fd_d{i}"] = company, date
+		whens.append(f"WHEN %(fd_c{i})s THEN %(fd_d{i})s")
+	return f" AND {date_expr} >= (CASE {company_expr} {' '.join(whens)} ELSE '0001-01-01' END)", params
+
+
+def _undated_filter(company_expr, dates):
+	"""For a table without a date: (" AND ...", params) limiting it to companies
+	with no from-date, or None when every company has one (leave the table)."""
+	dated = tuple(sorted(c for c, d in dates.items() if d))
+	if not dated:
+		return "", {}
+	if len(dated) == len(dates):
+		return None
+	return f" AND {company_expr} NOT IN %(fd_dated)s", {"fd_dated": dated}
 
 
 # ---------------------------------------------------------------------------
@@ -512,6 +553,7 @@ def migrate(from_date=None, commit=False) -> dict:
 	started = time.monotonic()
 	resolved = resolve_from_date(from_date)
 	from_date = resolved.date
+	dates = {c: v.date for c, v in resolved.companies.items()}
 	problems = get_switch_problems(check_verified=False)
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Branch Cost Centers are not ready"))
@@ -540,6 +582,7 @@ def migrate(from_date=None, commit=False) -> dict:
 		"undated": [],
 		"from_date": from_date,
 		"from_date_reason": resolved.reason,
+		"company_from_dates": {c: (v.date, v.reason) for c, v in resolved.companies.items()},
 	}
 	gl_before = _gl_by_cost_center()
 	before = _balances() if commit else None
@@ -550,6 +593,8 @@ def migrate(from_date=None, commit=False) -> dict:
 		+ (f", from {from_date}" if from_date else "")
 	)
 	echo(f"  {resolved.reason}")
+	for company, v in resolved.companies.items():
+		echo(f"  {company}: {v.date or '-'} ({v.reason})")
 
 	# Step 3: every table with both location and cost_center.
 	specs, skipped = branch_tables()
@@ -563,17 +608,22 @@ def migrate(from_date=None, commit=False) -> dict:
 		exp_total = chg_total = 0
 		for scope in spec["scopes"]:
 			params = dict(scope["params"])
-			date_sql = ""
-			if from_date and not scope["date"]:
+			if scope["date"]:
+				date_sql, date_params = _date_filter(scope["date"], scope["company"], dates)
+			else:
 				# With a from-date every earlier row stays as it is; a table
-				# without a date cannot tell earlier rows apart, so it is left.
+				# without a date cannot tell earlier rows apart, so it is left
+				# (for the companies that have a from-date).
+				undated = _undated_filter(scope["company"], dates)
 				label = table + (f" (rows of {scope['params']['ptype']})" if scope["join"] else "")
-				report["undated"].append(label)
-				echo(f"  not migrated (no date column): {label}")
-				continue
-			if from_date:
-				date_sql = f" AND {scope['date']} >= %(from_date)s"
-				params["from_date"] = from_date
+				if undated is None:
+					report["undated"].append(label)
+					echo(f"  not migrated (no date column): {label}")
+					continue
+				date_sql, date_params = undated
+				if date_sql:
+					report["undated"].append(label + " " + _("(companies with a from-date)"))
+			params.update(date_params)
 			from_where = (
 				f"FROM `{table}` t {scope['join']} {MIRROR_JOIN.format(company=scope['company'])} "
 				f"WHERE NOT (t.cost_center <=> m.name){date_sql}"
@@ -592,19 +642,19 @@ def migrate(from_date=None, commit=False) -> dict:
 
 	# Steps 4 and 5.
 	_progress(len(specs), len(specs) + 2, _("Rows without a Location"))
-	_derive(run, mirrors, from_date, report, gl_delta)
+	_derive(run, mirrors, dates, report, gl_delta)
 	_progress(len(specs) + 1, len(specs) + 2, _("Billing branch"))
-	_fill_billing_branch(run, from_date, report)
+	_fill_billing_branch(run, dates, report)
 	_progress(len(specs) + 2, len(specs) + 2, _("Checks"))
 
 	# What is still without a branch: GL rows with no Location, by voucher type.
-	date_sql = " AND g.posting_date >= %(from_date)s" if from_date else ""
+	date_sql, date_params = _date_filter("g.posting_date", "g.company", dates)
 	report["listed"] = frappe.db.sql(
 		f"""SELECT g.voucher_type, COUNT(*) FROM `tabGL Entry` g
 		WHERE g.is_cancelled = 0 AND IFNULL(g.location, '') = ''
 		AND {_unallocated('g', 'g.company')}{date_sql}
 		GROUP BY g.voucher_type ORDER BY 2 DESC""",
-		{"from_date": from_date},
+		date_params,
 	)
 	if report["listed"]:
 		echo("  Left without a branch (GL rows with no Location, by voucher type):")
@@ -744,10 +794,9 @@ def _warehouse_branch_map(report=None) -> dict:
 	return out
 
 
-def _derive(run, mirrors, from_date, report, gl_delta):
+def _derive(run, mirrors, dates, report, gl_delta):
 	wh_branch = _warehouse_branch_map(report)
-	date_sql = " AND p.posting_date >= %(from_date)s" if from_date else ""
-	params = {"from_date": from_date}
+	date_sql, params = _date_filter("p.posting_date", "p.company", dates)
 
 	# Stock Entry rows from their warehouse; ledger when the entry is one branch.
 	t0 = time.monotonic()
@@ -873,7 +922,7 @@ def _derive(run, mirrors, from_date, report, gl_delta):
 		frappe.db.commit()
 
 
-def _fill_billing_branch(run, from_date, report):
+def _fill_billing_branch(run, dates, report):
 	"""billing_branch from billing_location, else (internal documents only)
 	from custom_destination when it is exactly a Location's name."""
 	for doctype in ("Delivery Note", "Sales Invoice", "Sales Order"):
@@ -883,11 +932,10 @@ def _fill_billing_branch(run, from_date, report):
 		t0 = time.monotonic()
 		table = f"tab{doctype}"
 		date_col = "transaction_date" if doctype == "Sales Order" else "posting_date"
-		date_sql = f" AND t.{date_col} >= %(from_date)s" if from_date else ""
+		date_sql, params = _date_filter(f"t.{date_col}", "t.company", dates)
 		has_loc = meta.has_field("billing_location")
 		has_dest = meta.has_field("custom_destination")
 		internal = "IFNULL(t.is_bns_internal_customer, 0) = 1" if meta.has_field("is_bns_internal_customer") else "1 = 1"
-		params = {"from_date": from_date}
 		exp = chg = 0
 		sources = []
 		if has_loc:
@@ -1037,7 +1085,11 @@ def get_migration_status(from_date=None) -> dict:
 	status = {"running": is_job_enqueued(JOB_ID), "mode": get_branch_mode(), "last_run": last_run_id()}
 	try:
 		resolved = resolve_from_date(from_date or _saved_from_date())
-		status.update(from_date=resolved.date, reason=resolved.reason)
+		status.update(
+			from_date=resolved.date,
+			reason=resolved.reason,
+			companies=[{"company": c, "date": v.date, "reason": v.reason} for c, v in resolved.companies.items()],
+		)
 	except frappe.ValidationError as e:
 		frappe.clear_messages()
 		status["error"] = frappe.utils.strip_html(str(e))
@@ -1063,7 +1115,10 @@ def start(operation, commit=0):
 	if operation == "create_cost_centers":
 		kwargs["file_path"] = _map_file_path()
 	elif operation == "migrate":
-		kwargs["from_date"] = resolve_from_date(_saved_from_date()).date
+		# Pass the saved date as given (blank stays blank); resolving here only
+		# refuses a closed-period date before anything is queued.
+		kwargs["from_date"] = _saved_from_date()
+		resolve_from_date(kwargs["from_date"])
 		if commit and get_branch_mode() == COST_CENTER:
 			frappe.throw(_("Branch Dimension is Cost Center: migrate only while it is Location."))
 	else:
@@ -1178,6 +1233,8 @@ def format_report(operation, commit, result, started=None, user=None) -> str:
 		add(_("From date: {0} ({1})").format(result["from_date"], result["from_date_reason"]))
 	else:
 		add(_("From date: none ({0})").format(result["from_date_reason"]))
+	for company, (date, reason) in (result.get("company_from_dates") or {}).items():
+		add(f"  {company}: {date or '-'} ({reason})")
 	add(_("Run: {0}").format(result["run_id"]))
 	add("")
 	add(_("Tables (expected / changed / seconds):"))

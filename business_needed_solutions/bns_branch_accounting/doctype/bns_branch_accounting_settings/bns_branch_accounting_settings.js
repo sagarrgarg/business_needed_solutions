@@ -659,10 +659,14 @@ function bns_branch_show_from_date(frm) {
       let html;
       if (s.error) {
         html = '<span style="color:var(--red-600)">' + esc(s.error) + '</span>';
-      } else if (s.from_date) {
-        html = __('Effective From Date: {0}. {1}.', [frappe.datetime.str_to_user(s.from_date), esc(s.reason)]);
       } else {
-        html = esc(s.reason || '');
+        html = s.from_date
+          ? __('From Date: {0}. {1}.', [frappe.datetime.str_to_user(s.from_date), esc(s.reason)])
+          : esc(s.reason || '');
+        (s.companies || []).forEach(function(c) {
+          html += '<br>' + esc(c.company) + ': ' +
+            (c.date ? frappe.datetime.str_to_user(c.date) : '-') + ' (' + esc(c.reason) + ')';
+        });
       }
       if (s.running) html += '<br><b>' + __('A branch migration job is running.') + '</b>';
       frm.set_df_property('branch_migrate_from_date', 'description', html);

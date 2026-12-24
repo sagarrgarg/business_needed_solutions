@@ -48,9 +48,9 @@ background (one at a time) and writes its report to *Last Migration Report*.
    migration lists such warehouses and does not guess.
 
 4. **Check the from-date.** Rows dated before *Migrate From Date* are never changed. Left blank,
-   it is the later of the Accounting Rewrite Cutoff and the day after the last closed period
-   (submitted Period Closing Voucher or closed Accounting Period); with neither, every row is
-   migrated. The effective date and its reason show under the field and at the top of every
+   it is, for each company, the later of the Accounting Rewrite Cutoff and the day after that
+   company's last closed period (submitted Period Closing Voucher or closed Accounting Period);
+   with neither, every row is migrated. The effective date and its reason show under the field and at the top of every
    report. A date inside a closed period is refused: a Period Closing Voucher closes Profit and
    Loss per cost centre, so moving a closed year's rows would leave it not netting to zero per
    cost centre. When a from-date applies, tables with no posting or transaction date (assets,
