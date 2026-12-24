@@ -766,6 +766,24 @@ def _derive(run, mirrors, from_date, report, gl_delta):
 		voucher_branches[r.parent].add(branch)
 		if branch:
 			by_branch[branch].append(r.name)
+	# Rows of the same entries that already have a branch (or get one from
+	# their Location in step 3, which a dry run has not written) count too.
+	if voucher_branches:
+		loc_branch = {loc: cc for cc, loc in mirrors.items()}
+		for i in range(0, len(voucher_branches), CHUNK):
+			chunk = tuple(list(voucher_branches)[i : i + CHUNK])
+			for parent, cc, loc, company in frappe.db.sql(
+				"""SELECT t.parent, t.cost_center, t.location, p.company FROM `tabStock Entry Detail` t
+				INNER JOIN `tabStock Entry` p ON p.name = t.parent
+				WHERE t.parent IN %(names)s""",
+				{"names": chunk},
+			):
+				mirror = loc_branch.get(loc)
+				if mirror and frappe.get_cached_value(COST_CENTER, mirror, "company") == company:
+					voucher_branches[parent].add(mirror)
+				elif cc in mirrors:
+					voucher_branches[parent].add(cc)
+	report["mixed_vouchers"] = sorted(v for v, b in voucher_branches.items() if len(b - {None}) > 1)
 	exp = chg = 0
 	for cc, names in by_branch.items():
 		e, c = _set_rows(run, "tabStock Entry Detail", names, cc, mirrors.get(cc))
@@ -1185,6 +1203,12 @@ def format_report(operation, commit, result, started=None, user=None) -> str:
 		for doctype, names in unmatched.items():
 			more = f" (+{len(names) - 20})" if len(names) > 20 else ""
 			add(f"  {doctype}: {len(names)}: {', '.join(names[:20])}{more}")
+	if result.get("mixed_vouchers"):
+		add("")
+		add(_("Stock Entries in more than one branch (ledger left as it is):"))
+		names = result["mixed_vouchers"]
+		more = f" (+{len(names) - 20})" if len(names) > 20 else ""
+		add(f"  {len(names)}: {', '.join(names[:20])}{more}")
 	if result.get("ambiguous_warehouses"):
 		add("")
 		add(_("Warehouses linked to several branches (set Warehouse > Cost Center to choose one):"))

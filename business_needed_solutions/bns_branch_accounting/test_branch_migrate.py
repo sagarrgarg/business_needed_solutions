@@ -248,6 +248,34 @@ class TestMigrate(MigrateBase):
 		branch_migrate.undo(commit=True)
 		self.assertFalse(frappe.db.get_value("Warehouse", WH_B, "cost_center"))
 
+	def test_stock_entry_in_two_branches_keeps_its_ledger(self):
+		# Row 1 has a Location (branch A), row 2 only a warehouse (branch B).
+		d = self.default_cc
+		se = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Stock Entry",
+					"company": COMPANY,
+					"posting_date": "2026-12-11",
+					"stock_entry_type": "Material Receipt",
+					"purpose": "Material Receipt",
+					"items": [
+						{"item_code": ITEM, "qty": 1, "t_warehouse": WH_B, "cost_center": d, "location": LOC_A},
+						{"item_code": ITEM, "qty": 1, "t_warehouse": WH_B, "cost_center": d},
+					],
+				}
+			)
+		)
+		gl = _gl("Stock Entry", se.name, STOCK_ADJ, 70, 0, d)
+		dry = branch_migrate.migrate()
+		self.assertIn(se.name, dry["mixed_vouchers"])
+		report = branch_migrate.migrate(commit=True)
+		self.assertTrue(report["ok"], report["checks"])
+		self.assertIn(se.name, report["mixed_vouchers"])
+		self.assertEqual(frappe.db.get_value("GL Entry", gl, "cost_center"), d)
+		self.assertEqual(frappe.db.get_value("Stock Entry Detail", se.items[0].name, "cost_center"), self.cc_a)
+		self.assertEqual(frappe.db.get_value("Stock Entry Detail", se.items[1].name, "cost_center"), self.cc_b)
+
 	def test_rerun_finds_nothing(self):
 		branch_migrate.migrate(commit=True)
 		report = branch_migrate.migrate()
