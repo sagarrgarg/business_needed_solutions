@@ -74,6 +74,9 @@ RESTORED, KEPT, CLOSED = 1, 2, 3
 BACKUP_TABLE = f"tab{BACKUP}"
 # Tables with location + cost_center that must not be rewritten.
 EXCLUDED_TABLES = {"tabBudget", BACKUP_TABLE}
+# Child rows that get their branch from their warehouse (_derive), not from the
+# document's Location.
+NO_INHERIT_TABLES = {"tabStock Entry Detail"}
 LEDGER_TABLES = ("tabGL Entry", "tabPayment Ledger Entry")
 CHUNK = 500
 
@@ -408,6 +411,8 @@ def branch_tables() -> tuple[list[dict], list[str]]:
 						"params": {"ptype": ptype},
 						"company": "p.company",
 						"date": f"p.{pdate}" if pdate else None,
+						# A row with no Location of its own takes the document's.
+						"inherit": "location" in pcols and table not in NO_INHERIT_TABLES,
 					}
 				)
 		if scopes:
@@ -627,6 +632,10 @@ def migrate(from_date=None, commit=False) -> dict:
 			e, c = run.change(table, "cost_center", "m.name", from_where, params)
 			exp_total += e
 			chg_total += c
+			if scope.get("inherit"):
+				e, c = _inherit_document_branch(run, table, scope, params, date_sql)
+				exp_total += e
+				chg_total += c
 		if commit:
 			frappe.db.commit()
 		secs = time.monotonic() - t0
@@ -688,6 +697,31 @@ def migrate(from_date=None, commit=False) -> dict:
 	clear_branch_cache()
 	report["ok"] = ok
 	return report
+
+
+def _inherit_document_branch(run, table, scope, params, date_sql) -> tuple[int, int]:
+	"""Item and tax rows with no Location and an unallocated cost centre take
+	the document's branch and its mirror Location, as set_branch does for new
+	documents. ERPNext rebuilds the ledger from these rows on a repost, so a
+	row left on the default cost centre would move its ledger lines back."""
+	base = (
+		f"FROM `{table}` t {scope['join']} "
+		f"{MIRROR_JOIN.replace('t.location', 'p.location').format(company=scope['company'])} "
+		f"WHERE IFNULL(t.location, '') = ''{date_sql}"
+	)
+	e1, c1 = run.change(
+		table, "cost_center", "m.name", f"{base} AND {_unallocated('t', scope['company'])}", params
+	)
+	# The Location goes where the row now has the document's branch (in a dry
+	# run: where it would get it), so both runs count the same rows.
+	e2, c2 = run.change(
+		table,
+		"location",
+		"m.mirror_location",
+		f"{base} AND (t.cost_center <=> m.name OR {_unallocated('t', scope['company'])})",
+		params,
+	)
+	return e1 + e2, c1 + c2
 
 
 def _record(report, kind, expected, changed, seconds, commit):

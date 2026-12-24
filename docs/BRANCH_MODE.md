@@ -5,7 +5,8 @@ Each site says what a "branch" is in **BNS Branch Accounting Settings > Branch >
 - **Location** (default): today's behaviour. Nothing changes for sites that never switch.
 - **Cost Center**: a branch is an enabled leaf Cost Center. Location is still filled on every
   document as the branch's mirror, so reports and integrations that read `location`,
-  `billing_location` or `lbs_location_code` keep working.
+  `billing_location` or `lbs_location_code` keep working. Keep the *Location* Accounting
+  Dimension enabled: disabled, ERPNext stops writing Location on new and reposted ledger rows.
 
 Nothing switches or migrates on its own. No patch or migrate step changes `cost_center` values.
 
@@ -95,6 +96,10 @@ are and are listed.
 ## Rows the migration cannot place
 
 Rows without a Location get a branch only when it is certain:
+- item, tax and other child rows of a document that has a Location, when the row's cost centre
+  is blank or the company default: the document's branch and its mirror Location, as new
+  documents get them. ERPNext rebuilds the ledger from these rows on a repost, so a row left on
+  the default cost centre would move its ledger lines back;
 - Stock Entry rows, from their warehouse;
 - Stock Reconciliation and Payment Entry, when everything is in one branch.
 

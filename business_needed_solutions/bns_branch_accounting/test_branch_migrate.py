@@ -433,6 +433,97 @@ class TestDryRunMatchesCommit(MigrateBase):
 		self.assertNotIn("Payment Entry", dry)
 
 
+class TestRowsTakeTheirDocumentsBranch(MigrateBase):
+	"""Item and tax rows with no Location of their own take the document's branch,
+	as set_branch does for new documents: ERPNext rebuilds the ledger from them
+	on a repost, so a row left on the default cost centre would undo the move."""
+
+	def setUp(self):
+		super().setUp()
+		if not frappe.db.has_column("Sales Invoice Item", "location"):
+			self.skipTest("no Location dimension on Sales Invoice Item")
+		d = self.default_cc
+
+		def invoice(posting_date, items):
+			return _raw_insert(
+				frappe.get_doc(
+					{
+						"doctype": "Sales Invoice",
+						"company": COMPANY,
+						"customer": "_Test Registered Customer",
+						"posting_date": posting_date,
+						"cost_center": d,
+						"location": LOC_A,
+						"items": items,
+						"taxes": [{"charge_type": "On Net Total", "account_head": CASH, "cost_center": d}],
+					}
+				)
+			)
+
+		self.si = invoice(
+			"2026-12-10",
+			[
+				{"item_code": ITEM, "qty": 1, "cost_center": d},  # no Location: the document's branch
+				{"item_code": ITEM, "qty": 1, "cost_center": None},  # blank: the same
+				{"item_code": ITEM, "qty": 1, "cost_center": self.cc_b},  # chosen by hand: kept
+				{"item_code": ITEM, "qty": 1, "cost_center": d, "location": LOC_B},  # its own Location wins
+			],
+		)
+		self.old = invoice("2025-04-10", [{"item_code": ITEM, "qty": 1, "cost_center": d}])
+
+	def _rows(self, doc):
+		return [frappe.db.get_value("Sales Invoice Item", r.name, ["cost_center", "location"]) for r in doc.items]
+
+	def test_rows_follow_the_document(self):
+		branch_migrate.migrate(commit=True)
+		self.assertEqual(
+			self._rows(self.si),
+			[(self.cc_a, LOC_A), (self.cc_a, LOC_A), (self.cc_b, None), (self.cc_b, LOC_B)],
+		)
+		tax = frappe.db.get_value("Sales Taxes and Charges", self.si.taxes[0].name, ["cost_center", "location"])
+		self.assertEqual(tax, (self.cc_a, LOC_A))
+
+	def test_from_date_leaves_older_rows(self):
+		branch_migrate.migrate(from_date="2026-01-01", commit=True)
+		self.assertEqual(self._rows(self.old), [(self.default_cc, None)])
+
+	def test_dry_run_counts_what_commit_changes(self):
+		def rows(report):
+			return {t["table"]: t["expected"] for t in report["tables"]}
+
+		dry = rows(branch_migrate.migrate())
+		report = branch_migrate.migrate(commit=True)
+		self.assertTrue(report["ok"], report["checks"])
+		self.assertEqual(dry["tabSales Invoice Item"], rows(report)["tabSales Invoice Item"])
+		self.assertEqual(
+			{t["table"]: t["changed"] for t in report["tables"]}["tabSales Invoice Item"], dry["tabSales Invoice Item"]
+		)
+
+	def test_undo_restores_rows(self):
+		before = self._rows(self.si)
+		branch_migrate.migrate(commit=True)
+		branch_migrate.undo(commit=True)
+		self.assertEqual(self._rows(self.si), before)
+
+	def test_stock_entry_rows_keep_their_warehouse_branch(self):
+		if not frappe.db.has_column("Stock Entry", "location"):
+			self.skipTest("no Location on Stock Entry")
+		se = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Stock Entry",
+					"company": COMPANY,
+					"posting_date": "2026-12-10",
+					"location": LOC_A,
+					"purpose": "Material Receipt",
+					"items": [{"item_code": ITEM, "qty": 1, "t_warehouse": WH_B, "cost_center": self.default_cc}],
+				}
+			)
+		)
+		branch_migrate.migrate(commit=True)
+		self.assertEqual(frappe.db.get_value("Stock Entry Detail", se.items[0].name, "cost_center"), self.cc_b)
+
+
 class TestBillingBranchFromAddress(MigrateBase):
 	"""An internal document with no billing Location takes the branch whose
 	address it is billed to."""
