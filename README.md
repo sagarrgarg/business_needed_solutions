@@ -152,6 +152,8 @@ Business Needed Solutions is a comprehensive enterprise-grade application that e
 
 ## 🔧 **Configuration Guide**
 
+**Branch mode (Location or Cost Center):** see [docs/BRANCH_MODE.md](docs/BRANCH_MODE.md) for what a branch is on a site, and how to switch, migrate and undo.
+
 ### **BNS Settings Configuration**
 
 #### **1. General Settings**
