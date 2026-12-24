@@ -362,6 +362,57 @@ class TestMigrate(MigrateBase):
 		self.assertFalse(branch.get_migration_verified_on())
 
 
+class TestDryRunMatchesCommit(MigrateBase):
+	"""A dry run must report what a commit would do."""
+
+	def _payment_for_invoice(self):
+		d = self.default_cc
+		si = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Sales Invoice",
+					"company": COMPANY,
+					"customer": "_Test Registered Customer",
+					"posting_date": "2026-12-10",
+					"cost_center": d,
+					"location": LOC_A,
+				}
+			)
+		)
+		pe = _raw_insert(
+			frappe.get_doc(
+				{
+					"doctype": "Payment Entry",
+					"company": COMPANY,
+					"posting_date": "2026-12-11",
+					"payment_type": "Receive",
+					"party_type": "Customer",
+					"party": "_Test Registered Customer",
+					"cost_center": d,
+					"references": [
+						{"reference_doctype": "Sales Invoice", "reference_name": si.name, "allocated_amount": 10}
+					],
+				}
+			)
+		)
+		_gl("Payment Entry", pe.name, CASH, 10, 0, d, posting_date="2026-12-11")
+		return pe.name
+
+	def test_payment_entry_branch_found_in_dry_run(self):
+		pe = self._payment_for_invoice()
+		dry = {r["kind"]: r["expected"] for r in branch_migrate.migrate()["derived"]}
+		self.assertGreater(dry.get("Payment Entry (one branch)", 0), 0)
+		branch_migrate.migrate(commit=True)
+		self.assertEqual(frappe.db.get_value("Payment Entry", pe, "cost_center"), self.cc_a)
+
+	def test_dry_run_lists_only_rows_a_commit_leaves(self):
+		self._payment_for_invoice()
+		dry = dict(branch_migrate.migrate()["listed"])
+		committed = dict(branch_migrate.migrate(commit=True)["listed"])
+		self.assertEqual(dry, committed)
+		self.assertNotIn("Payment Entry", dry)
+
+
 class TestVerifiedStamp(MigrateBase):
 	"""A commit run clears the old stamp first; only a passing run sets it again."""
 

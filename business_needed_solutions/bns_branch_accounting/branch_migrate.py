@@ -459,6 +459,9 @@ class Run:
 		self.commit = commit
 		self.id = f"{now_datetime():%Y%m%d%H%M%S}-{frappe.generate_hash(length=6)}"
 		self.batch = 0
+		# (voucher_type, voucher_no) whose ledger rows got a derived branch: a dry
+		# run writes nothing, so its "left without a branch" list leaves them out.
+		self.ledger_vouchers = set()
 
 	def change(self, table, field, new_expr, from_where, params) -> tuple[int, int]:
 		"""Back up then set `field` = new_expr on the rows of from_where.
@@ -651,13 +654,17 @@ def migrate(from_date=None, commit=False) -> dict:
 
 	# What is still without a branch: GL rows with no Location, by voucher type.
 	date_sql, date_params = _date_filter("g.posting_date", "g.company", dates)
-	report["listed"] = frappe.db.sql(
-		f"""SELECT g.voucher_type, COUNT(*) FROM `tabGL Entry` g
+	left = defaultdict(int)
+	for vtype, vno, n in frappe.db.sql(
+		f"""SELECT g.voucher_type, g.voucher_no, COUNT(*) FROM `tabGL Entry` g
 		WHERE g.is_cancelled = 0 AND IFNULL(g.location, '') = ''
 		AND {_unallocated('g', 'g.company')}{date_sql}
-		GROUP BY g.voucher_type ORDER BY 2 DESC""",
+		GROUP BY g.voucher_type, g.voucher_no""",
 		date_params,
-	)
+	):
+		if (vtype, vno) not in run.ledger_vouchers:
+			left[vtype] += n
+	report["listed"] = sorted(left.items(), key=lambda kv: -kv[1])
 	if report["listed"]:
 		echo("  Left without a branch (GL rows with no Location, by voucher type):")
 		for vtype, n in report["listed"]:
@@ -742,6 +749,8 @@ def _set_voucher_ledger(run, voucher_type, voucher_no, cc, mirror, gl_delta):
 			_note_gl_move(gl_delta, from_where, "%(cc)s", {**params, "cc": cc})
 		names = [r[0] for r in frappe.db.sql(f"SELECT t.name {from_where}", params)]
 		if names:
+			if table == "tabGL Entry":
+				run.ledger_vouchers.add((voucher_type, voucher_no))
 			e, c = _set_rows(run, table, names, cc, mirror)
 			exp += e
 			chg += c
@@ -888,6 +897,7 @@ def _derive(run, mirrors, dates, report, gl_delta):
 	_record(report, "Stock Reconciliation (one branch)", exp, chg, time.monotonic() - t0, run.commit)
 
 	# Payment Entry: header, deductions and ledger, when references are one branch.
+	branch_of_location = {loc: cc for cc, loc in mirrors.items()}
 	t0 = time.monotonic()
 	exp = chg = 0
 	for name, company in frappe.db.sql(
@@ -895,7 +905,6 @@ def _derive(run, mirrors, dates, report, gl_delta):
 		WHERE IFNULL(p.location, '') = '' AND {_unallocated('p', 'p.company')}{date_sql}""",
 		params,
 	):
-		default = frappe.get_cached_value("Company", company, "cost_center")
 		branches = set()
 		for dt, dn in frappe.db.sql(
 			"""SELECT reference_doctype, reference_name FROM `tabPayment Entry Reference`
@@ -903,8 +912,11 @@ def _derive(run, mirrors, dates, report, gl_delta):
 				('Sales Invoice', 'Purchase Invoice', 'Sales Order', 'Purchase Order')""",
 			name,
 		):
-			cc = frappe.db.get_value(dt, dn, "cost_center")
-			branches.add(cc if cc and cc != default and cc in mirrors else None)
+			# The reference's branch, else its Location's mirror: a dry run has not
+			# moved the reference yet, and one before the from-date stays unmoved.
+			ref = frappe.db.get_value(dt, dn, ["cost_center", "location"], as_dict=True) or {}
+			cc = ref.get("cost_center")
+			branches.add(cc if cc in mirrors else branch_of_location.get(ref.get("location")))
 		if len(branches) != 1 or None in branches:
 			continue
 		cc = branches.pop()
