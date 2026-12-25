@@ -29,6 +29,13 @@ from business_needed_solutions.bns_branch_accounting.test_branch_dimension impor
 from business_needed_solutions.bns_branch_accounting.test_branch_fill import _raw_insert
 
 CASH = f"Cash - {ABBR}"
+
+
+def _nothing():
+	import contextlib
+
+	return contextlib.nullcontext()
+
 EXPENSE = f"Freight and Forwarding Charges - {ABBR}"
 STOCK_ADJ = f"Stock Adjustment - {ABBR}"
 ITEM = "_Test Trading Goods 1"
@@ -363,23 +370,39 @@ class TestMigrate(MigrateBase):
 		with self.assertRaises(frappe.ValidationError):
 			branch_migrate.undo(commit=True)
 
-	def test_ledger_check_catches_a_bad_total(self):
-		real = branch_migrate._gl_by_cost_center
-		calls = []
-
-		def skewed():
-			calls.append(1)
-			data = real()
-			if len(calls) > 1:  # after the migration
-				dr, cr = data.get(self.cc_a, [0, 0])
-				data[self.cc_a] = [dr + 1, cr]
-			return data
-
-		with patch.object(branch_migrate, "_gl_by_cost_center", skewed):
+	def _assert_ledger_check_fails(self, check, **patches):
+		with patch.multiple(branch_migrate, **patches) if patches else _nothing():
 			report = branch_migrate.migrate(commit=True)
-		self.assertFalse(report["ok"])
-		self.assertFalse(report["checks"]["ledger per cost centre"])
+		self.assertFalse(report["ok"], report["checks"])
+		self.assertFalse(report["checks"][check], report["checks"])
 		self.assertFalse(branch.get_migration_verified_on())
+		return report
+
+	def test_ledger_check_catches_a_row_left_off_its_branch(self):
+		# A step that forgets the ledger: GL rows keep a cost centre that is not
+		# their Location's branch. Measured against the Location, not the update.
+		_gl("Journal Entry", "BNS-LEDGER-LEFT", CASH, 7, 0, self.cc_b, LOC_A)
+		real = branch_migrate.branch_tables
+
+		def without_ledger():
+			specs, skipped = real()
+			return [s for s in specs if s["table"] != "tabGL Entry"], skipped
+
+		self._assert_ledger_check_fails("ledger per branch", branch_tables=without_ledger)
+
+	def test_ledger_check_catches_rows_put_on_the_wrong_branch(self):
+		# A wrong mapping moves rows of Location A onto branch B: the update
+		# itself is consistent, the result is not.
+		wrong = (
+			f"INNER JOIN `tabCost Center` m ON m.name = '{self.cc_b}' "
+			"AND m.company = {company} AND m.is_group = 0 AND m.disabled = 0"
+		)
+		self._assert_ledger_check_fails("ledger per branch", MIRROR_JOIN=wrong)
+
+	def test_location_without_a_branch_fails_the_check(self):
+		ensure_location("BNS Test Loc Without Branch", "BNSNB", None, None)
+		_gl("Journal Entry", "BNS-LEDGER-NOBRANCH", CASH, 5, 0, self.default_cc, "BNS Test Loc Without Branch")
+		self._assert_ledger_check_fails("Location without branch")
 
 
 class TestDryRunMatchesCommit(MigrateBase):

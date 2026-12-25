@@ -63,8 +63,10 @@ background (one at a time) and writes its report to *Last Migration Report*.
 
 6. **Commit.** Press *Migrate: Commit* when nobody is posting. It waits until no Repost Item
    Valuation or Repost Payment Ledger is queued. It backs up every value it changes, never touches
-   `modified`, never posts, cancels or reposts. It checks row counts, ledger totals per cost
-   centre, the trial balance, party balances and stock balances. Only when every check passes
+   `modified`, never posts, cancels or reposts. It checks row counts; that each branch's ledger
+   totals equal its Location's totals before the run plus only rows that had no branch; that no
+   ledger row keeps a Location without its branch; and the trial balance, party balances and
+   stock balances. Only when every check passes
    does it stamp *Branch Migration Verified On*. If someone posted while it ran, a check fails
    and the site stays unverified: run it again in a quiet moment (it only moves what is left).
 

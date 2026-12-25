@@ -37,9 +37,11 @@ migrate
    period (Period Closing Voucher or closed Accounting Period); a from-date
    before a company's first open day is refused (resolve_from_date);
 7. never deletes or clears a Location, renames, posts, cancels or reposts;
-8. checks changed = expected rows, ledger totals per cost centre = old totals
-   plus the moved rows, and unchanged trial balance, party balances and stock
-   balances; only then writes branch_migration_verified_on.
+8. checks changed = expected rows; ledger per branch: each branch's totals
+   after = its Location's totals before plus only rows that had no branch,
+   nothing else moved; no ledger row keeps a Location without its branch; and
+   unchanged trial balance, party balances and stock balances; only then
+   writes branch_migration_verified_on.
 
 undo restores every backed-up value whose current value is still
 the migrated one (newest run first), leaves rows dated inside a closed period
@@ -525,24 +527,78 @@ def _balances():
 	return {"trial balance": tb, "party balances": party, "stock balances": stock}
 
 
-def _gl_by_cost_center():
+UNALLOCATED_KEY = "~unallocated"
+# The rule the checks hold the run to, written out on its own (not MIRROR_JOIN)
+# so a fault in what the run uses cannot also pass the check.
+_CHECK_BRANCH_JOIN = (
+	"LEFT JOIN `tabCost Center` m ON m.mirror_location = g.location "
+	"AND m.company = g.company AND m.is_group = 0 AND m.disabled = 0"
+)
+OLD_KEY = "~before from-date: "
+NO_BRANCH_KEY = "~no branch: "
+
+
+def _gl_branch_totals(dates, after) -> dict:
+	"""{(company, key): [debit, credit]} of every GL row, independent of how the
+	run moves them.
+
+	From each company's from-date on, a row with a Location counts for the
+	branch its Location mirrors before the run (NO_BRANCH_KEY + Location if it
+	mirrors none) and for its own cost centre after. A row with no Location
+	counts for its cost centre, or UNALLOCATED_KEY. Rows dated before the
+	from-date count for OLD_KEY + their cost centre."""
+	date_sql, params = _date_filter("g.posting_date", "g.company", dates)
+	in_range = date_sql[len(" AND ") :] if date_sql else "1 = 1"
+	located = "g.cost_center" if after else f"IFNULL(m.name, CONCAT('{NO_BRANCH_KEY}', g.location))"
+	key = f"""CASE
+		WHEN NOT ({in_range}) THEN CONCAT('{OLD_KEY}', IFNULL(g.cost_center, ''))
+		WHEN IFNULL(g.location, '') != '' THEN IFNULL({located}, '')
+		WHEN {_unallocated('g', 'g.company')} THEN '{UNALLOCATED_KEY}'
+		ELSE g.cost_center END"""
+	join = "" if after else _CHECK_BRANCH_JOIN
 	return {
-		r[0]: [flt(r[1]), flt(r[2])]
-		for r in frappe.db.sql("SELECT IFNULL(cost_center, ''), SUM(debit), SUM(credit) FROM `tabGL Entry` GROUP BY 1")
+		(company, k): [flt(dr), flt(cr)]
+		for company, k, dr, cr in frappe.db.sql(
+			f"""SELECT g.company, {key} AS k, SUM(g.debit), SUM(g.credit)
+			FROM `tabGL Entry` g {join} GROUP BY g.company, k""",
+			params,
+		)
 	}
 
 
-def _note_gl_move(delta, from_where, new_expr, params):
-	"""Add the GL debit/credit about to move from old to new cost centre."""
-	for old, new, dr, cr in frappe.db.sql(
-		f"""SELECT IFNULL(t.cost_center, ''), {new_expr}, IFNULL(SUM(t.debit), 0), IFNULL(SUM(t.credit), 0)
-		{from_where} GROUP BY 1, 2""",
+def _ledger_check(before, after, branches) -> list[str]:
+	"""What the run did wrong to the ledger, measured by _gl_branch_totals.
+
+	A branch may only gain (rows that had no branch), unallocated rows may only
+	shrink, and nothing else may move: not another cost centre, not a row dated
+	before the from-date, and no row may keep a Location that mirrors no branch."""
+	problems = []
+	for company, k in sorted(set(before) | set(after)):
+		was, now = before.get((company, k), [0, 0]), after.get((company, k), [0, 0])
+		moved = [flt(now[i] - was[i], 2) for i in (0, 1)]
+		if k.startswith(NO_BRANCH_KEY):
+			problems.append(f"{company}: {k}")
+		elif k == UNALLOCATED_KEY:
+			if any(m > 0.005 for m in moved):
+				problems.append(f"{company}: unallocated rows grew by {moved}")
+		elif k in branches:
+			if any(m < -0.005 for m in moved):
+				problems.append(f"{company}: branch {k} lost {moved}")
+		elif any(abs(m) > 0.005 for m in moved):
+			problems.append(f"{company}: {k or 'blank cost centre'} moved {moved}")
+	return problems
+
+
+def _location_without_branch(dates) -> int:
+	"""GL rows from the from-date on whose Location is set but whose cost centre
+	is not the branch that Location mirrors."""
+	date_sql, params = _date_filter("g.posting_date", "g.company", dates)
+	join = _CHECK_BRANCH_JOIN
+	return frappe.db.sql(
+		f"""SELECT COUNT(*) FROM `tabGL Entry` g {join}
+		WHERE IFNULL(g.location, '') != '' AND NOT (g.cost_center <=> m.name){date_sql}""",
 		params,
-	):
-		delta[old][0] -= flt(dr)
-		delta[old][1] -= flt(cr)
-		delta[new][0] += flt(dr)
-		delta[new][1] += flt(cr)
+	)[0][0]
 
 
 def _unallocated(alias, company_expr):
@@ -591,9 +647,8 @@ def migrate(from_date=None, commit=False) -> dict:
 		"from_date_reason": resolved.reason,
 		"company_from_dates": {c: (v.date, v.reason) for c, v in resolved.companies.items()},
 	}
-	gl_before = _gl_by_cost_center()
+	gl_before = _gl_branch_totals(dates, after=False) if commit else None
 	before = _balances() if commit else None
-	gl_delta = defaultdict(lambda: [0.0, 0.0])
 
 	echo(
 		f"Run {run.id} ({'COMMIT' if commit else 'dry run'}), {len(mirrors)} branch cost centres"
@@ -627,8 +682,6 @@ def migrate(from_date=None, commit=False) -> dict:
 				f"FROM `{table}` t {scope['join']} {MIRROR_JOIN.format(company=scope['company'])} "
 				f"WHERE NOT (t.cost_center <=> m.name){date_sql}"
 			)
-			if table == "tabGL Entry":
-				_note_gl_move(gl_delta, from_where, "m.name", params)
 			e, c = run.change(table, "cost_center", "m.name", from_where, params)
 			exp_total += e
 			chg_total += c
@@ -645,7 +698,7 @@ def migrate(from_date=None, commit=False) -> dict:
 
 	# Steps 4 and 5.
 	_progress(len(specs), len(specs) + 2, _("Rows without a Location"))
-	_derive(run, mirrors, dates, report, gl_delta)
+	_derive(run, mirrors, dates, report)
 	_progress(len(specs) + 1, len(specs) + 2, _("Billing branch"))
 	_fill_billing_branch(run, dates, report)
 	_progress(len(specs) + 2, len(specs) + 2, _("Checks"))
@@ -675,12 +728,15 @@ def migrate(from_date=None, commit=False) -> dict:
 	# Step 8: checks.
 	checks = report["checks"]
 	checks["rows"] = all(t["expected"] == t["changed"] for t in report["tables"] + report["derived"])
-	gl_after = _gl_by_cost_center()
-	checks["ledger per cost centre"] = all(
-		abs(gl_before.get(cc, [0, 0])[i] + gl_delta.get(cc, [0, 0])[i] - gl_after.get(cc, [0, 0])[i]) < 0.005
-		for cc in set(gl_before) | set(gl_after) | set(gl_delta)
-		for i in (0, 1)
-	)
+	ledger_problems = _ledger_check(gl_before, _gl_branch_totals(dates, after=True), set(mirrors))
+	checks["ledger per branch"] = not ledger_problems
+	stray = _location_without_branch(dates)
+	checks["Location without branch"] = not stray
+	for problem in ledger_problems[:20]:
+		echo(f"    {problem}")
+	if stray:
+		echo(f"    {stray} ledger rows have a Location but not its branch cost centre")
+	report["ledger_problems"] = ledger_problems
 	after = _balances()
 	for key in before:
 		checks[key] = before[key] == after[key]
@@ -757,7 +813,7 @@ def _set_rows(run, table, names, cc, mirror):
 	return expected, changed
 
 
-def _set_voucher_ledger(run, voucher_type, voucher_no, cc, mirror, gl_delta):
+def _set_voucher_ledger(run, voucher_type, voucher_no, cc, mirror):
 	"""Ledger rows of one voucher that have neither a Location nor a branch."""
 	exp = chg = 0
 	params = {"vt": voucher_type, "vn": voucher_no}
@@ -768,8 +824,6 @@ def _set_voucher_ledger(run, voucher_type, voucher_no, cc, mirror, gl_delta):
 			f"FROM `{table}` t WHERE t.voucher_type = %(vt)s AND t.voucher_no = %(vn)s "
 			f"AND IFNULL(t.location, '') = '' AND {_unallocated('t', 't.company')}"
 		)
-		if table == "tabGL Entry":
-			_note_gl_move(gl_delta, from_where, "%(cc)s", {**params, "cc": cc})
 		names = [r[0] for r in frappe.db.sql(f"SELECT t.name {from_where}", params)]
 		if names:
 			if table == "tabGL Entry":
@@ -828,7 +882,7 @@ def _warehouse_branch_map(report=None) -> dict:
 	return out
 
 
-def _derive(run, mirrors, dates, report, gl_delta):
+def _derive(run, mirrors, dates, report):
 	wh_branch = _warehouse_branch_map(report)
 	date_sql, params = _date_filter("p.posting_date", "p.company", dates)
 
@@ -875,7 +929,7 @@ def _derive(run, mirrors, dates, report, gl_delta):
 	for voucher, branches in voucher_branches.items():
 		if len(branches) == 1 and None not in branches:
 			cc = next(iter(branches))
-			e, c = _set_voucher_ledger(run, "Stock Entry", voucher, cc, mirrors.get(cc), gl_delta)
+			e, c = _set_voucher_ledger(run, "Stock Entry", voucher, cc, mirrors.get(cc))
 			exp += e
 			chg += c
 	_record(report, "Stock Entry (from warehouse)", exp, chg, time.monotonic() - t0, run.commit)
@@ -914,7 +968,7 @@ def _derive(run, mirrors, dates, report, gl_delta):
 			continue
 		cc = branches.pop()
 		e, c = _set_rows(run, "tabStock Reconciliation", [name], cc, mirrors.get(cc))
-		e2, c2 = _set_voucher_ledger(run, "Stock Reconciliation", name, cc, mirrors.get(cc), gl_delta)
+		e2, c2 = _set_voucher_ledger(run, "Stock Reconciliation", name, cc, mirrors.get(cc))
 		exp += e + e2
 		chg += c + c2
 	_record(report, "Stock Reconciliation (one branch)", exp, chg, time.monotonic() - t0, run.commit)
@@ -951,7 +1005,7 @@ def _derive(run, mirrors, dates, report, gl_delta):
 			{"name": name, "company": company},
 		)
 		e1, c1 = _set_rows(run, "tabPayment Entry Deduction", deductions, cc, mirror) if deductions else (0, 0)
-		e2, c2 = _set_voucher_ledger(run, "Payment Entry", name, cc, mirror, gl_delta)
+		e2, c2 = _set_voucher_ledger(run, "Payment Entry", name, cc, mirror)
 		exp += e + e1 + e2
 		chg += c + c1 + c2
 	_record(report, "Payment Entry (one branch)", exp, chg, time.monotonic() - t0, run.commit)
