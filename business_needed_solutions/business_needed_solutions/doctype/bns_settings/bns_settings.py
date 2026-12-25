@@ -10,6 +10,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint
 from typing import Dict, List, Any
+
+from business_needed_solutions.business_needed_solutions.overrides import invoice_number_control
 import logging
 
 # Configure logging
@@ -31,6 +33,7 @@ class BNSSettings(Document):
     
     def validate(self) -> None:
         self._validate_stock_value_conservation_rules()
+        invoice_number_control.validate_settings(self)
 
     def _validate_stock_value_conservation_rules(self) -> None:
         """
@@ -78,6 +81,7 @@ class BNSSettings(Document):
         """
         Handle document updates and apply settings when discount type changes.
         """
+        invoice_number_control.on_settings_update(self)
         if not self.has_value_changed('discount_type'):
             return
             

@@ -154,6 +154,8 @@ Business Needed Solutions is a comprehensive enterprise-grade application that e
 
 **Branch mode (Location or Cost Center):** see [docs/BRANCH_MODE.md](docs/BRANCH_MODE.md) for what a branch is on a site, and how to switch, migrate and undo.
 
+**Invoice number control:** see [docs/INVOICE_NUMBER_CONTROL.md](docs/INVOICE_NUMBER_CONTROL.md) for void after month end, no deletion of invoices, and new numbers for amended documents.
+
 ### **BNS Settings Configuration**
 
 #### **1. General Settings**
