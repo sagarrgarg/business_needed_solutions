@@ -13,26 +13,77 @@ import frappe
 from frappe import _
 from frappe.contacts.doctype.address.address import get_address_display
 
+from business_needed_solutions.bns_branch_accounting.branch import (
+    get_branch_details,
+    get_branch_for_location,
+    is_cost_center_mode,
+)
 from business_needed_solutions.bns_branch_accounting.utils import is_bns_internal_customer
 
 
 def set_customer_address_from_billing_location(doc, method=None):
-    """Set customer_address and GST fields from billing_location.linked_address on save (BNS customers only)."""
-    if not doc.get("billing_location"):
-        return
-    if not is_bns_internal_customer(doc):
-        return
+    """Set customer_address and GST fields from the billing branch on save (BNS customers only).
 
-    linked_address = frappe.db.get_value(
-        "Location", doc.billing_location, "linked_address"
-    )
+    Location mode: the branch is `billing_location` (unchanged behaviour).
+    Cost Center mode: the branch is `billing_branch`, required on internal
+    Delivery Notes and Sales Invoices; `billing_location` is set from its mirror.
+    """
+    if is_cost_center_mode() and doc.meta.has_field("billing_branch"):
+        linked_address = _billing_branch_address(doc)
+        if not linked_address:
+            return
+    else:
+        if not doc.get("billing_location"):
+            return
+        if not is_bns_internal_customer(doc):
+            return
+
+        linked_address = frappe.db.get_value(
+            "Location", doc.billing_location, "linked_address"
+        )
+        if not linked_address:
+            frappe.throw(
+                _("Billing Location {0} does not have a Linked Address.").format(
+                    frappe.bold(doc.billing_location)
+                )
+            )
+
+    _apply_customer_address(doc, linked_address)
+
+
+def _billing_branch_address(doc):
+    """Cost Center mode: resolve billing_branch, mirror it to billing_location and
+    return the address to bill to (None when nothing applies)."""
+    if not is_bns_internal_customer(doc):
+        return None
+
+    if not doc.get("billing_branch") and doc.get("billing_location"):
+        # Documents made before the switch carry only the Location.
+        doc.billing_branch = get_branch_for_location(doc.billing_location)
+
+    if not doc.get("billing_branch"):
+        if doc.doctype in ("Delivery Note", "Sales Invoice"):
+            frappe.throw(
+                _("Billing Branch (the receiving branch) is required on an internal {0}.").format(_(doc.doctype)),
+                title=_("Billing Branch Missing"),
+            )
+        return None
+
+    details = get_branch_details(doc.billing_branch)
+    if details.mirror:
+        doc.billing_location = details.mirror
+
+    linked_address = details.address
+    if not linked_address and details.mirror:
+        linked_address = frappe.db.get_value("Location", details.mirror, "linked_address")
     if not linked_address:
         frappe.throw(
-            _("Billing Location {0} does not have a Linked Address.").format(
-                frappe.bold(doc.billing_location)
-            )
+            _("Billing Branch {0} does not have a Linked Address.").format(frappe.bold(doc.billing_branch))
         )
+    return linked_address
 
+
+def _apply_customer_address(doc, linked_address):
     doc.customer_address = linked_address
     doc.address_display = get_address_display(linked_address)
 

@@ -77,7 +77,7 @@
   "property": "read_only_depends_on",
   "property_type": null,
   "row_name": null,
-  "value": "eval:doc.billing_location && doc.is_bns_internal_customer"
+  "value": "eval:(doc.billing_location || doc.billing_branch) && doc.is_bns_internal_customer"
  },
  {
   "default_value": null,
@@ -93,7 +93,7 @@
   "property": "read_only_depends_on",
   "property_type": null,
   "row_name": null,
-  "value": "eval:doc.billing_location && doc.is_bns_internal_customer"
+  "value": "eval:(doc.billing_location || doc.billing_branch) && doc.is_bns_internal_customer"
  },
  {
   "default_value": null,
@@ -109,7 +109,7 @@
   "property": "read_only_depends_on",
   "property_type": null,
   "row_name": null,
-  "value": "eval:doc.billing_location && doc.is_bns_internal_customer"
+  "value": "eval:(doc.billing_location || doc.billing_branch) && doc.is_bns_internal_customer"
  },
  {
   "default_value": null,

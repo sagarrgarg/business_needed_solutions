@@ -13,6 +13,54 @@ class BNSBranchAccountingSettings(Document):
 	def validate(self):
 		self._migrate_legacy_cutoff()
 		self._validate_cutoff_dependency()
+		self._validate_branch_dimension()
+
+	def on_update(self):
+		from business_needed_solutions.bns_branch_accounting.branch import clear_branch_cache
+
+		clear_branch_cache()
+
+	def _validate_branch_dimension(self):
+		"""Switching the branch dimension is a one-off, System Manager decision.
+
+		Cost Center is refused until every coded Location has exactly one
+		enabled leaf Cost Center mirroring it and Migrate: Commit (Branch
+		Migration section) has verified the site. Going back to Location is allowed, with a warning.
+		"""
+		from business_needed_solutions.bns_branch_accounting.branch import (
+			COST_CENTER,
+			LOCATION,
+			get_switch_problems,
+		)
+
+		if not self.branch_dimension:
+			self.branch_dimension = LOCATION
+		before = self.get_doc_before_save()
+		previous = (before.get("branch_dimension") if before else None) or LOCATION
+		if self.branch_dimension == previous:
+			return
+
+		frappe.only_for("System Manager")
+
+		if self.branch_dimension == COST_CENTER:
+			problems = get_switch_problems()
+			if problems:
+				frappe.throw(
+					_("This site cannot use Cost Center as the branch yet:")
+					+ "<ul>"
+					+ "".join(f"<li>{frappe.utils.escape_html(p)}</li>" for p in problems)
+					+ "</ul>",
+					title=_("Branch Dimension"),
+				)
+		else:
+			frappe.msgprint(
+				_(
+					"The branch is now the Location dimension again. Documents made in Cost Center"
+					" mode keep their branch cost centres; new documents use Location."
+				),
+				title=_("Branch Dimension"),
+				indicator="orange",
+			)
 
 	def _migrate_legacy_cutoff(self):
 		"""One-time migration: copy old Date field into new FY Link fields."""

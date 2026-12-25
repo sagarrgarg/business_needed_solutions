@@ -38,6 +38,7 @@ def after_migrate() -> None:
         backfill_diff_gstin_opt_in_for_legacy_internal_dns()
         ensure_asset_transfer_movement_fields()
         ensure_bns_in_transit_location()
+        ensure_branch_dimension_fields()
 
         logger.info("BNS Branch Accounting post-migration setup completed successfully")
 
@@ -100,6 +101,95 @@ def ensure_asset_transfer_movement_fields() -> None:
         frappe.db.commit()
     except Exception as e:
         logger.error("Error ensuring asset transfer movement fields: %s", str(e))
+        frappe.db.rollback()
+
+
+CC_MODE_JS = "frappe.boot.bns_branch_mode=='Cost Center'"
+
+
+def get_branch_dimension_fields() -> dict:
+    """Custom fields for the Location / Cost Center branch mode.
+
+    All are hidden in Location mode (`frappe.boot.bns_branch_mode`), so forms do
+    not change there, and none prints. Nothing here writes any data.
+    """
+    cc = CC_MODE_JS
+    common = {"module": "BNS Branch Accounting", "print_hide": 1}
+
+    def f(**kw):
+        return {**common, **kw}
+
+    return {
+        "Cost Center": [
+            f(fieldname="bns_branch_section", label="Branch", fieldtype="Section Break",
+              insert_after="old_parent", collapsible=1,
+              depends_on=f"eval:{cc} || doc.branch_code || doc.mirror_location"),
+            f(fieldname="branch_code", label="Branch Code", fieldtype="Data", unique=1,
+              insert_after="bns_branch_section",
+              description="Document number code. Must equal the mirror Location's Location Code."),
+            f(fieldname="mirror_location", label="Mirror Location", fieldtype="Link", options="Location",
+              unique=1, insert_after="branch_code",
+              description="Written to the Location dimension on every document of this branch."),
+            f(fieldname="is_gstin_primary", label="Primary Branch for its GSTIN", fieldtype="Check",
+              insert_after="mirror_location"),
+            f(fieldname="bns_branch_column", fieldtype="Column Break", insert_after="is_gstin_primary"),
+            f(fieldname="linked_address", label="Linked Address", fieldtype="Link", options="Address",
+              insert_after="bns_branch_column"),
+            f(fieldname="linked_warehouse", label="Linked Warehouse", fieldtype="Link", options="Warehouse",
+              insert_after="linked_address"),
+        ],
+        "Warehouse": [
+            f(fieldname="cost_center", label="Branch Cost Center", fieldtype="Link", options="Cost Center",
+              insert_after="parent_warehouse", depends_on=f"eval:{cc}",
+              description="Branch of this warehouse. Child warehouses without one use their parent's."),
+        ],
+        "Account": [
+            f(fieldname="default_branch_cost_center", label="Default Branch Cost Center", fieldtype="Link",
+              options="Cost Center", insert_after="parent_account", depends_on=f"eval:{cc}",
+              description="Journal Entry rows on this account with no branch take this cost centre."),
+        ],
+        "Journal Entry": [
+            f(fieldname="branch_cost_center", label="Branch", fieldtype="Link", options="Cost Center",
+              insert_after="posting_date", depends_on=f"eval:{cc}",
+              description="Fills the cost centre of rows that have none."),
+        ],
+        "Delivery Note": [
+            f(fieldname="billing_branch", label="Billing Branch", fieldtype="Link", options="Cost Center",
+              insert_after="billing_location", depends_on=f"eval:{cc} && doc.is_bns_internal_customer"),
+        ],
+        "Sales Invoice": [
+            f(fieldname="billing_branch", label="Billing Branch", fieldtype="Link", options="Cost Center",
+              insert_after="billing_location", depends_on=f"eval:{cc} && doc.is_bns_internal_customer"),
+        ],
+        "Sales Order": [
+            f(fieldname="billing_branch", label="Billing Branch", fieldtype="Link", options="Cost Center",
+              insert_after="billing_location", depends_on=f"eval:{cc} && doc.is_bns_internal_customer"),
+        ],
+        "Asset": [
+            f(fieldname="bns_dispatch_cost_center", label="BNS Dispatch Cost Center", fieldtype="Link",
+              options="Cost Center", insert_after="bns_transit_target_location", read_only=1, hidden=1,
+              no_copy=1, description="Sender cost centre captured at dispatch (Cost Center mode)."),
+            f(fieldname="bns_transit_target_cost_center", label="BNS Transit Target Cost Center",
+              fieldtype="Link", options="Cost Center", insert_after="bns_dispatch_cost_center", read_only=1,
+              hidden=1, no_copy=1, description="Receiver cost centre captured at dispatch (Cost Center mode)."),
+        ],
+    }
+
+
+def ensure_branch_dimension_fields() -> None:
+    """Idempotently create the branch-mode custom fields. Writes no data."""
+    from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+    try:
+        fields = get_branch_dimension_fields()
+        # billing_location is a BNS fixture; skip billing_branch where it is absent.
+        for dt in ("Delivery Note", "Sales Invoice", "Sales Order"):
+            if not frappe.get_meta(dt).has_field("billing_location"):
+                fields.pop(dt, None)
+        create_custom_fields(fields, ignore_validate=True, update=True)
+        frappe.db.commit()
+    except Exception as e:
+        logger.error("Error ensuring branch dimension fields: %s", str(e))
         frappe.db.rollback()
 
 

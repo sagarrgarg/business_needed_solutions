@@ -40,6 +40,7 @@ from frappe.utils import cint, cstr, flt, getdate, today
 from business_needed_solutions.bns_branch_accounting import internal_parity as ip
 from business_needed_solutions.bns_branch_accounting import internal_transfer_scan as scan
 from business_needed_solutions.bns_branch_accounting import utils
+from business_needed_solutions.bns_branch_accounting.branch import get_billing_branch
 
 _ALLOWED_ADDRESS_SEARCHFIELDS = {"name", "address_title"}
 
@@ -248,8 +249,9 @@ def get_document_parity_mismatches(filters=None):
 		key = (doctype, name)
 		if key not in sender_info:
 			fields = ["company_address", "customer_address"]
-			if doctype and frappe.get_meta(doctype).has_field("billing_location"):
-				fields.append("billing_location")
+			for opt in ("billing_location", "billing_branch"):
+				if doctype and frappe.get_meta(doctype).has_field(opt):
+					fields.append(opt)
 			sender_info[key] = (
 				frappe.db.get_value(doctype, name, fields, as_dict=True) if doctype and name else None
 			) or frappe._dict()
@@ -257,7 +259,7 @@ def get_document_parity_mismatches(filters=None):
 
 	for f in scan.parity_findings(filters):
 		sender = _sender(f.sender_type, f.sender)
-		source_location = _s(sender.get("billing_location"))
+		source_location = _s(get_billing_branch(sender))
 		purchase_location = f.location if f.doctype in (scan.PR, scan.PI) else ""
 		location_mismatch = ""
 		if source_location and purchase_location and source_location != purchase_location:

@@ -5912,6 +5912,9 @@ def bns_guard_asset_in_transit(doc, method: Optional[str] = None) -> None:
     rows = _bns_asset_transfer_rows(doc)
     if not rows:
         return
+    from business_needed_solutions.bns_branch_accounting import branch_assets
+
+    branch_assets.guard_dispatch(doc)  # Cost Center mode only
     if not (doc.get("billing_location") or "").strip():
         frappe.throw(
             _("Billing Location (destination branch) is required to transfer a fixed asset on this document."),
@@ -5974,6 +5977,10 @@ def bns_create_asset_transfer_movement(doc, method: Optional[str] = None) -> Non
         )
         logger.info("BNS asset transfer: dispatched %s to transit via %s (dest %s)", asset_name, doc.name, destination)
 
+    from business_needed_solutions.bns_branch_accounting import branch_assets
+
+    branch_assets.on_dispatch(doc, [ar["asset"] for ar in rows])  # Cost Center mode only
+
 
 def bns_cancel_asset_transfer_movement(doc, method: Optional[str] = None) -> None:
     """on_cancel on a sender (DN/SI): cancel the dispatch Asset Movement, restore
@@ -5993,6 +6000,10 @@ def bns_cancel_asset_transfer_movement(doc, method: Optional[str] = None) -> Non
             vals["location"] = pre
         frappe.db.set_value("Asset", asset_name, vals, update_modified=False)
         logger.info("BNS asset transfer: cancelled dispatch of %s via %s (restored to %s)", asset_name, doc.name, pre)
+
+        from business_needed_solutions.bns_branch_accounting import branch_assets
+
+        branch_assets.on_dispatch_cancel(asset_name)  # restores a Cost Center mode dispatch
 
 
 def _bns_create_receiver_movement(doc, rows) -> None:

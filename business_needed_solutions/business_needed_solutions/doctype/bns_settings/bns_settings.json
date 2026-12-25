@@ -105,7 +105,21 @@
   "ineligible_itc_authorized_role",
   "tab_break_assets",
   "asset_naming_section",
-  "enable_bns_asset_naming"
+  "enable_bns_asset_naming",
+  "document_numbering_tab",
+  "unsubmitted_invoices_section",
+  "void_unsubmitted_invoices",
+  "void_apply_from",
+  "void_days_after_month_end",
+  "void_column_break",
+  "void_notify_role",
+  "show_drafts_to_void",
+  "show_older_drafts",
+  "amended_documents_section",
+  "amend_with_new_number",
+  "amend_new_number_doctypes",
+  "add_major_documents",
+  "amend_rule_status"
  ],
  "fields": [
   {
@@ -743,12 +757,112 @@
    "fieldname": "enable_bns_asset_naming",
    "fieldtype": "Check",
    "label": "Enable BNS Asset Naming"
+  },
+  {
+   "fieldname": "document_numbering_tab",
+   "fieldtype": "Tab Break",
+   "label": "Document Numbering"
+  },
+  {
+   "fieldname": "unsubmitted_invoices_section",
+   "fieldtype": "Section Break",
+   "label": "Unsubmitted Invoices",
+   "description": "A Sales Invoice number belongs to the month it was taken in. A draft not submitted by the end of its month plus the days allowed becomes void: it keeps its number, counts as cancelled in GSTR-1 Table 13, and cannot be edited, submitted or deleted. A void invoice cannot be brought back."
+  },
+  {
+   "fieldname": "void_unsubmitted_invoices",
+   "fieldtype": "Check",
+   "label": "Void Unsubmitted Invoices After Month End",
+   "default": "0",
+   "permlevel": 1
+  },
+  {
+   "fieldname": "void_apply_from",
+   "fieldtype": "Date",
+   "label": "Apply From",
+   "permlevel": 1,
+   "depends_on": "eval:doc.void_unsubmitted_invoices",
+   "mandatory_depends_on": "eval:doc.void_unsubmitted_invoices",
+   "description": "First day of a month. Invoices dated earlier are never touched by these rules."
+  },
+  {
+   "fieldname": "void_days_after_month_end",
+   "fieldtype": "Int",
+   "label": "Days Allowed After Month End",
+   "permlevel": 1,
+   "depends_on": "eval:doc.void_unsubmitted_invoices",
+   "mandatory_depends_on": "eval:doc.void_unsubmitted_invoices",
+   "description": "0 to 10. The monthly GSTR-1 is due on the 11th, so a draft must be settled before then."
+  },
+  {
+   "fieldname": "void_column_break",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "void_notify_role",
+   "fieldtype": "Link",
+   "options": "Role",
+   "label": "Tell This Role",
+   "permlevel": 1,
+   "depends_on": "eval:doc.void_unsubmitted_invoices",
+   "description": "Gets a notification on the last day of the month and on the last allowed day when drafts are waiting."
+  },
+  {
+   "fieldname": "show_drafts_to_void",
+   "fieldtype": "Button",
+   "label": "Show Drafts That Would Become Void",
+   "permlevel": 1,
+   "depends_on": "eval:doc.void_unsubmitted_invoices"
+  },
+  {
+   "fieldname": "show_older_drafts",
+   "fieldtype": "Button",
+   "label": "Show Older Drafts",
+   "permlevel": 1,
+   "depends_on": "eval:doc.void_apply_from",
+   "description": "Drafts dated before Apply From. Check them by hand: submit or discard."
+  },
+  {
+   "fieldname": "amended_documents_section",
+   "fieldtype": "Section Break",
+   "label": "Amended Documents",
+   "description": "An amended document takes the next normal number instead of the old number with -1. BNS writes the rule into Frappe's Document Naming Settings for the documents listed here."
+  },
+  {
+   "fieldname": "amend_with_new_number",
+   "fieldtype": "Check",
+   "label": "Give Amended Documents a New Number",
+   "default": "0",
+   "permlevel": 1
+  },
+  {
+   "fieldname": "amend_new_number_doctypes",
+   "fieldtype": "Table MultiSelect",
+   "options": "BNS Amended Document",
+   "label": "Documents",
+   "permlevel": 1,
+   "depends_on": "eval:doc.amend_with_new_number",
+   "mandatory_depends_on": "eval:doc.amend_with_new_number"
+  },
+  {
+   "fieldname": "add_major_documents",
+   "fieldtype": "Button",
+   "label": "Add Major Documents",
+   "permlevel": 1,
+   "depends_on": "eval:doc.amend_with_new_number"
+  },
+  {
+   "fieldname": "amend_rule_status",
+   "fieldtype": "HTML",
+   "label": "Rule in Frappe",
+   "permlevel": 1,
+   "depends_on": "eval:doc.amend_with_new_number"
   }
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-24 18:00:00.000000",
+ "modified": "2026-12-25 22:00:00.000000",
  "modified_by": "Administrator",
  "module": "Business Needed Solutions",
  "name": "BNS Settings",

@@ -65,7 +65,7 @@ doctype_js = {
               "Stock Entry" : "public/js/doctype_item_grid_controls.js",
               
               # Sales Documents
-              "Sales Invoice" : ["public/js/doctype_item_grid_controls.js", "public/js/sales_invoice_form.js"],
+              "Sales Invoice" : ["public/js/doctype_item_grid_controls.js", "public/js/sales_invoice_form.js", "public/js/invoice_number_control.js"],
               "Sales Order" : ["public/js/doctype_item_grid_controls.js", "public/js/update_items_override.js"],
               "Delivery Note" : "public/js/doctype_item_grid_controls.js",
               
@@ -212,7 +212,16 @@ override_doctype_class = {
 # 	}
 # }
 
+# Branch mode (Location / Cost Center) for desk forms.
+extend_bootinfo = "business_needed_solutions.bns_branch_accounting.branch.boot_session"
+
 doc_events = {
+    "Landed Cost Voucher": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch_fill.fill_landed_cost_voucher",
+    },
+    "Cost Center": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch.validate_cost_center_branch",
+    },
     "Address": {
         "before_save": "business_needed_solutions.business_needed_solutions.overrides.address_preferred_flags.enforce_suppress_preferred_address",
         # MSME Registration Detail rows (when MSME Settings > MSME Detail Source is Address)
@@ -263,6 +272,7 @@ doc_events = {
         ]
     },
     "Stock Entry": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch_fill.fill_stock_entry",
         "before_save": "business_needed_solutions.business_needed_solutions.overrides.batch_naming.set_custom_batch_nos",
         "before_submit": [
             "business_needed_solutions.business_needed_solutions.overrides.ensure_stock_patches.before_submit",
@@ -333,6 +343,7 @@ doc_events = {
         ]
     },
     "Stock Reconciliation": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch_fill.fill_stock_reconciliation",
         "before_save": "business_needed_solutions.business_needed_solutions.overrides.batch_naming.set_custom_batch_nos",
         "before_submit": [
             "business_needed_solutions.business_needed_solutions.overrides.ensure_stock_patches.before_submit",
@@ -340,9 +351,16 @@ doc_events = {
         "on_submit": "business_needed_solutions.business_needed_solutions.overrides.submission_restriction.validate_submission_permission"
     },
     "Sales Invoice": {
+        # Invoice number control (BNS Settings > Document Numbering): keep a
+        # number in its month, void late drafts, never delete a covered invoice.
+        "before_insert": "business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.before_insert",
+        "onload": "business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.onload",
+        "on_trash": "business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.on_trash",
         # Before ERPNext's own validation, so a discount credit note is validated
         # as the non-stock return it becomes (no stock, no serial/batch bundles).
+        # The month rule also runs here, before ERPNext resets posting_date.
         "before_validate": [
+            "business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.before_validate",
             "business_needed_solutions.business_needed_solutions.overrides.invoice_discount_credit_note.normalize_invoice_discount_credit_note",
         ],
         "validate": [
@@ -429,6 +447,8 @@ doc_events = {
         ]
     },
     "Journal Entry": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch_fill.fill_journal_entry",
+        "before_submit": "business_needed_solutions.bns_branch_accounting.branch_fill.block_unallocated_manual_journal_entry",
         "on_submit": [
             "business_needed_solutions.business_needed_solutions.overrides.submission_restriction.validate_submission_permission",
             "business_needed_solutions.bns_branch_accounting.utils.bns_repost_asset_transfers_on_depreciation"
@@ -439,6 +459,7 @@ doc_events = {
         ]
     },
     "Payment Entry": {
+        "validate": "business_needed_solutions.bns_branch_accounting.branch_fill.fill_payment_entry",
         "on_submit": "business_needed_solutions.business_needed_solutions.overrides.submission_restriction.validate_submission_permission",
         "on_cancel": "business_needed_solutions.bns_branch_accounting.utils.bns_ignore_repost_ledger_links_on_cancel"
     },
@@ -519,7 +540,9 @@ scheduler_events = {
         "business_needed_solutions.bns_branch_accounting.common_party_squareoff.scheduled_squareoff_run",
         "business_needed_solutions.bns_branch_accounting.utils.reassert_bns_internal_invoice_status",
         # Bin == last live Stock Ledger Entry, every pair.
-        "business_needed_solutions.business_needed_solutions.bin_ledger_sync.scheduled_bin_ledger_sync_full"
+        "business_needed_solutions.business_needed_solutions.bin_ledger_sync.scheduled_bin_ledger_sync_full",
+        # Unsubmitted Sales Invoices: warnings, then void drafts of closed months.
+        "business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.run_daily"
     ],
     "weekly": [
         "business_needed_solutions.business_needed_solutions.gl_sle_audit.scheduled_auto_fix_missing_ledgers"

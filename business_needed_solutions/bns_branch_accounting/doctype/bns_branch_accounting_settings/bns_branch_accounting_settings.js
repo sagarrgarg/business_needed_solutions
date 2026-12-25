@@ -562,3 +562,149 @@ frappe.ui.form.on('BNS Branch Accounting Settings', {
     }, __('Actions'));
   }
 });
+
+// Branch Migration (Branch tab): runs branch_migrate.py as one background job
+// at a time; the server is authoritative for every refusal.
+// hooks.py doctype_js also includes this file, so the form script holds it
+// twice: only var/function declarations here, and handlers registered once.
+var BNS_BRANCH_API = 'business_needed_solutions.bns_branch_accounting.branch_migrate.';
+var BNS_BRANCH_EVENT = 'bns_branch_migration';
+var bns_branch_migration_registered;
+
+if (!bns_branch_migration_registered) {
+bns_branch_migration_registered = true;
+frappe.ui.form.on('BNS Branch Accounting Settings', {
+  setup: function(frm) {
+    frappe.realtime.on(BNS_BRANCH_EVENT, function(data) {
+      if (!frm.bns_branch_pending) return;
+      if (data.progress) {
+        frappe.show_progress(__('Branch Migration'), data.progress[0], data.progress[1], data.label || '');
+        return;
+      }
+      if (data.done) {
+        frappe.hide_progress();
+        const after = frm.bns_branch_pending;
+        frm.bns_branch_pending = null;
+        frm.reload_doc().then(function() { after(data); });
+      }
+    });
+  },
+
+  refresh: function(frm) {
+    if (!frappe.user.has_role('System Manager')) return;
+    bns_branch_show_from_date(frm);
+
+    var group = __('Branch Migration');
+    var cost_center_mode = frm.doc.branch_dimension === 'Cost Center';
+    var blocked_msg = __('Branch Dimension is Cost Center. Set it back to Location and save before undoing.');
+
+    frm.add_custom_button(__('Create Branch Cost Centers'), function() {
+      bns_branch_run(frm, 'create_cost_centers', 0, function(data) {
+        bns_branch_report_dialog(frm, data, __('Commit'), function() {
+          frappe.confirm(__('Create and update these branch Cost Centers?'), function() {
+            bns_branch_run(frm, 'create_cost_centers', 1, function(res) { bns_branch_report_dialog(frm, res); });
+          });
+        });
+      });
+    }, group);
+
+    frm.add_custom_button(__('Migrate: Dry Run'), function() {
+      bns_branch_run(frm, 'migrate', 0, function(data) { bns_branch_report_dialog(frm, data); });
+    }, group);
+
+    frm.add_custom_button(__('Migrate: Commit'), function() {
+      frappe.confirm(
+        __('This writes the branch Cost Center onto every document row, ledger entry and asset from the From Date shown under Migrate From Date. Every changed value is backed up and can be undone. Run it when nobody is posting: postings made while it runs make the checks fail and the site stays unverified. Continue?'),
+        function() {
+          bns_branch_run(frm, 'migrate', 1, function(data) { bns_branch_report_dialog(frm, data); });
+        }
+      );
+    }, group);
+
+    const undo_btn = frm.add_custom_button(__('Undo Last Migration'), function() {
+      if (cost_center_mode) return frappe.msgprint(blocked_msg);
+      bns_branch_run(frm, 'undo', 0, function(data) {
+        bns_branch_report_dialog(frm, data, __('Undo (Commit)'), function() {
+          frappe.confirm(
+            __('Restore the old cost centres of the last migration run and clear Branch Migration Verified On?'),
+            function() {
+              bns_branch_run(frm, 'undo', 1, function(res) { bns_branch_report_dialog(frm, res); });
+            }
+          );
+        });
+      });
+    }, group);
+
+    if (cost_center_mode) {
+      undo_btn.addClass('disabled').attr('title', blocked_msg);
+    }
+  },
+
+  branch_migrate_from_date: function(frm) {
+    bns_branch_show_from_date(frm);
+  }
+});
+}
+
+function bns_branch_show_from_date(frm) {
+  frappe.call({
+    method: BNS_BRANCH_API + 'get_migration_status',
+    args: { from_date: frm.doc.branch_migrate_from_date || null },
+    callback: function(r) {
+      const s = r.message || {};
+      const esc = frappe.utils.escape_html;
+      let html;
+      if (s.error) {
+        html = '<span style="color:var(--red-600)">' + esc(s.error) + '</span>';
+      } else {
+        html = s.from_date
+          ? __('From Date: {0}. {1}.', [frappe.datetime.str_to_user(s.from_date), esc(s.reason)])
+          : esc(s.reason || '');
+        (s.companies || []).forEach(function(c) {
+          html += '<br>' + esc(c.company) + ': ' +
+            (c.date ? frappe.datetime.str_to_user(c.date) : '-') + ' (' + esc(c.reason) + ')';
+        });
+      }
+      if (s.running) html += '<br><b>' + __('A branch migration job is running.') + '</b>';
+      frm.set_df_property('branch_migrate_from_date', 'description', html);
+    }
+  });
+}
+
+function bns_branch_run(frm, operation, commit, after) {
+  if (frm.is_dirty()) {
+    frappe.msgprint(__('Save the form first: the migration reads the saved settings.'));
+    return;
+  }
+  frappe.call({
+    method: BNS_BRANCH_API + 'start',
+    args: { operation: operation, commit: commit },
+    freeze: true,
+    freeze_message: __('Starting...'),
+    callback: function(r) {
+      if (r.exc || !r.message) return;
+      frm.bns_branch_pending = after;
+      frappe.show_progress(__('Branch Migration'), 0, 1, __('Queued'));
+      frappe.show_alert({ message: __('Branch migration job started. You can keep working; the report will open here.'), indicator: 'blue' });
+    }
+  });
+}
+
+function bns_branch_report_dialog(frm, data, action_label, action) {
+  const ok = data.ok;
+  const d = new frappe.ui.Dialog({
+    title: ok ? __('Branch Migration Report') : __('Branch Migration Report: needs attention'),
+    size: 'extra-large',
+    fields: [{ fieldtype: 'HTML', fieldname: 'report' }],
+    primary_action_label: action && ok ? action_label : __('Close'),
+    primary_action: function() {
+      d.hide();
+      if (action && ok) action();
+    }
+  });
+  d.fields_dict.report.$wrapper.html(
+    '<pre style="max-height:60vh;overflow:auto;white-space:pre-wrap;font-size:12px">' +
+    frappe.utils.escape_html(data.report || '') + '</pre>'
+  );
+  d.show();
+}

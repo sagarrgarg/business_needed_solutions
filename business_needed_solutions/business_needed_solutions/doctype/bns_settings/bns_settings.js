@@ -142,3 +142,80 @@ frappe.ui.form.on('BNS Settings', {
         }, __('Actions'));
     }
 });
+
+// Document Numbering tab (overrides/invoice_number_control.py).
+frappe.ui.form.on('BNS Settings', {
+    setup: function(frm) {
+        frm.set_query('amend_new_number_doctypes', function() {
+            return {filters: {is_submittable: 1, istable: 0, issingle: 0}};
+        });
+    },
+    refresh: function(frm) {
+        bns_render_amend_rule_status(frm);
+    },
+    void_unsubmitted_invoices: function(frm) {
+        if (!frm.doc.void_unsubmitted_invoices) return;
+        if (!frm.doc.void_days_after_month_end) frm.set_value('void_days_after_month_end', 3);
+        if (!frm.doc.void_notify_role) frm.set_value('void_notify_role', 'Accounts Manager');
+    },
+    show_drafts_to_void: function(frm) {
+        bns_open_draft_list(frm, 'void');
+    },
+    show_older_drafts: function(frm) {
+        bns_open_draft_list(frm, 'older');
+    },
+    add_major_documents: function(frm) {
+        frappe.xcall('business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.get_major_documents')
+            .then(function(doctypes) {
+                var have = (frm.doc.amend_new_number_doctypes || []).map(function(r) { return r.document_type; });
+                doctypes.forEach(function(dt) {
+                    if (have.indexOf(dt) === -1) frm.add_child('amend_new_number_doctypes', {document_type: dt});
+                });
+                frm.refresh_field('amend_new_number_doctypes');
+                frm.dirty();
+                frappe.show_alert({message: __('Major documents added. Save to apply.'), indicator: 'blue'});
+            });
+    },
+    amend_with_new_number: function(frm) {
+        bns_render_amend_rule_status(frm);
+    }
+});
+
+function bns_open_draft_list(frm, kind) {
+    if (frm.is_dirty()) {
+        frappe.msgprint(__('Save the settings first.'));
+        return;
+    }
+    frappe.xcall('business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.get_draft_list_filters', {kind: kind})
+        .then(function(filters) {
+            frappe.route_options = filters;
+            frappe.set_route('List', 'Sales Invoice');
+        });
+}
+
+function bns_render_amend_rule_status(frm) {
+    var field = frm.get_field('amend_rule_status');
+    if (!field) return;
+    if (!frm.doc.amend_with_new_number || !(frm.doc.amend_new_number_doctypes || []).length) {
+        field.$wrapper.empty();
+        return;
+    }
+    frappe.xcall('business_needed_solutions.business_needed_solutions.overrides.invoice_number_control.get_amend_rule_status')
+        .then(function(rows) {
+            if (!rows.length) {
+                field.$wrapper.empty();
+                return;
+            }
+            var body = rows.map(function(r) {
+                var note = r.differs
+                    ? '<span class="indicator-pill red">' + __('Changed in Frappe: amended documents get {0}', [__(r.action)]) + '</span>'
+                    : '<span class="indicator-pill green">' + __('New number') + '</span>';
+                return '<tr><td>' + frappe.utils.escape_html(__(r.document_type)) + '</td><td>' + note + '</td></tr>';
+            }).join('');
+            field.$wrapper.html(
+                '<div class="text-muted small" style="margin-bottom:6px">' +
+                __('Rule Frappe holds now (Document Naming Settings > Amended Documents). Save again to restore a changed rule.') +
+                '</div><table class="table table-bordered table-sm"><tbody>' + body + '</tbody></table>'
+            );
+        });
+}
