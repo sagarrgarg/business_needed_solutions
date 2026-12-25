@@ -219,9 +219,13 @@ doc_events = {
         "validate": ["business_needed_solutions.business_needed_solutions.msme.validate_msme_details"],
     },
     "Customer": {
+        "before_validate": [
+            "business_needed_solutions.business_needed_solutions.overrides.party_controls.set_default_credit_limit",
+        ],
         "validate": [
             "business_needed_solutions.business_needed_solutions.overrides.pan_validation.validate_pan_uniqueness",
             "business_needed_solutions.bns_branch_accounting.overrides.internal_party.enforce_bns_over_standard_internal_customer",
+            "business_needed_solutions.business_needed_solutions.overrides.party_controls.validate_sales_person_on_new",
         ]
     },
     "Supplier": {
@@ -230,6 +234,7 @@ doc_events = {
             "business_needed_solutions.bns_branch_accounting.overrides.internal_party.enforce_bns_over_standard_internal_supplier",
             # MSME Registration Detail rows (when MSME Settings > MSME Detail Source is Supplier)
             "business_needed_solutions.business_needed_solutions.msme.validate_msme_details",
+            "business_needed_solutions.business_needed_solutions.overrides.party_controls.validate_supplier_controls_on_new",
         ]
     },
     "Item": {

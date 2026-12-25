@@ -24,6 +24,43 @@ function _sync_standard_internal_visibility(frm) {
 }
 
 /**
+ * New Supplier (BNS Settings > New Customer / Supplier Controls): Tax Withholding Category
+ * and Account Manager are mandatory. Internal suppliers are exempt.
+ */
+frappe.ui.form.on("Supplier", {
+	refresh: function (frm) {
+		_apply_new_supplier_controls(frm);
+	},
+	is_bns_internal_supplier: function (frm) {
+		_apply_new_supplier_controls(frm);
+	},
+	is_internal_supplier: function (frm) {
+		_apply_new_supplier_controls(frm);
+	},
+});
+
+function _apply_new_supplier_controls(frm) {
+	if (!frm.is_new()) return;
+
+	if (frappe.boot.bns_new_party_rules === undefined) {
+		frappe
+			.xcall(
+				"business_needed_solutions.business_needed_solutions.overrides.party_controls.get_new_party_rule_flags"
+			)
+			.then((flags) => {
+				frappe.boot.bns_new_party_rules = flags || {};
+				_apply_new_supplier_controls(frm);
+			});
+		return;
+	}
+	if (!frappe.boot.bns_new_party_rules.supplier) return;
+
+	const internal = frm.doc.is_bns_internal_supplier || frm.doc.is_internal_supplier;
+	frm.set_df_property("tax_withholding_category", "reqd", internal ? 0 : 1);
+	frm.set_df_property("bns_account_manager", "reqd", internal ? 0 : 1);
+}
+
+/**
  * MSME (ported from sigzen_msme): the "MSME Details" tab shows only when MSME Settings > MSME Detail Source
  * is Supplier (the rows are read from the Address otherwise).
  */
